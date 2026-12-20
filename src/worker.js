@@ -231,7 +231,14 @@ function adminPage() {
 <script>
 const $=id=>document.getElementById(id);
 async function api(path,opts={}){
-  const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts});
+  const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(),15000);
+  let r;
+  try{
+    r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts,signal:ctl.signal});
+  }catch(e){
+    throw new Error(e&&e.name==='AbortError'?'请求超时，请重试':'网络请求失败，请检查连接后重试');
+  }finally{clearTimeout(timer);}
   const d=await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(d.error||('HTTP '+r.status));
   return d;
@@ -259,7 +266,7 @@ async function batchAction(action,hours,confirmText){
     const d=await api('/admin/api/mailboxes/batch',{method:'POST',
       body:JSON.stringify({action,ids:[...selected],hours})});
     if(d.lines&&d.lines.length){
-      $('output').value=d.lines.join('\n');
+      $('output').value=d.lines.join('\\n');
       $('genErr').textContent='已更换 '+d.lines.length+' 个链接，旧链接已失效，新链接在上方输出框，请及时保存。';
     }
     selected.clear();
@@ -295,11 +302,15 @@ async function loadList(){
   }
   updateBatchBar();
 }
-async function showPanel(){$('loginCard').hidden=true;$('panel').hidden=false;await loadList();}
+async function showPanel(){await loadList();$('loginCard').hidden=true;$('panel').hidden=false;}
 $('loginBtn').onclick=async()=>{
+  const btn=$('loginBtn');
+  if(btn.disabled)return;
+  btn.disabled=true;btn.textContent='登录中…';$('loginErr').textContent='';
   try{await api('/admin/api/login',{method:'POST',body:JSON.stringify({password:$('password').value})});
-  $('loginErr').textContent='';await showPanel();}
-  catch(e){$('loginErr').textContent=e.message;}
+  await showPanel();}
+  catch(e){$('loginCard').hidden=false;$('panel').hidden=true;$('loginErr').textContent=e.message;}
+  finally{btn.disabled=false;btn.textContent='登录';}
 };
 $('password').addEventListener('keydown',e=>{if(e.key==='Enter')$('loginBtn').click();});
 $('logoutBtn').onclick=async()=>{await api('/admin/api/logout',{method:'POST'});location.reload();};
@@ -801,7 +812,7 @@ function extractCode(subject, body) {
 
 /* ---------------- 入口 ---------------- */
 
-async function handleFetch(request, env) {
+async function handleFetchInner(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
 
@@ -811,13 +822,13 @@ async function handleFetch(request, env) {
   if (path === "/code") return html(codePage());
   if (path === "/admin") return html(adminPage());
 
-  await ensureSchema(env);
-
   if (path === "/api/code" && request.method === "GET") {
+    await ensureSchema(env);
     return handleCodeApi(request, env);
   }
 
   if (path.startsWith("/admin/api/")) {
+    // 登录不依赖数据库：D1 异常时也要能明确返回密码对错，而不是卡住/500。
     if (path === "/admin/api/login" && request.method === "POST") {
       return handleLogin(request, env);
     }
@@ -827,6 +838,7 @@ async function handleFetch(request, env) {
         "Set-Cookie": `${SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
       });
     }
+    await ensureSchema(env);
     if (path === "/admin/api/generate" && request.method === "POST") {
       return handleGenerate(request, env);
     }
@@ -846,6 +858,19 @@ async function handleFetch(request, env) {
   }
 
   return json({ error: "不存在" }, 404);
+}
+
+async function handleFetch(request, env) {
+  try {
+    return await handleFetchInner(request, env);
+  } catch (err) {
+    // 接口异常也要返回 JSON，前端才能把原因显示出来，而不是无反应。
+    const path = new URL(request.url).pathname;
+    if (path.startsWith("/admin/api/") || path.startsWith("/api/")) {
+      return json({ error: "服务端错误，请稍后重试" }, 500);
+    }
+    return html("<!doctype html><meta charset=\"utf-8\"><title>出错了</title><p>服务端错误，请稍后重试。</p>", 500);
+  }
 }
 
 async function handleEmail(message, env) {
