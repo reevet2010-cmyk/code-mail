@@ -80,6 +80,16 @@ class MockD1 {
       this.mailboxes = this.mailboxes.filter((b) => !a.includes(b.id));
       return { meta: { changes: before - this.mailboxes.length } };
     }
+    if (sql.startsWith("UPDATE mailboxes SET token_hash")) {
+      const row = this.mailboxes.find((b) => b.id === a[1]);
+      if (!row) return { meta: { changes: 0 } };
+      if (this.mailboxes.some((b) => b.id !== row.id && b.token_hash === a[0])) {
+        throw new Error("UNIQUE constraint failed");
+      }
+      row.token_hash = a[0];
+      row.revoked = 0;
+      return { meta: { changes: 1 } };
+    }
     if (sql.startsWith("UPDATE mailboxes SET revoked = 1")) {
       const row = this.mailboxes.find((b) => b.id === a[0]);
       if (row) row.revoked = 1;
@@ -332,7 +342,9 @@ for (const [name, payload] of [
 res = await req("/admin/api/generate", {
   method: "POST", headers: auth, body: JSON.stringify({ count: 1, ttlHours: -1 }),
 });
-const permAddr = (await res.json()).lines[0].split("----")[0];
+const permLine = (await res.json()).lines[0];
+const permAddr = permLine.split("----")[0];
+const permToken = permLine.split("#")[1];
 const permBox = db.mailboxes.find((b) => b.address === permAddr);
 const permExpiry = permBox.expires_at;
 res = await req("/admin/api/mailboxes/batch", {
@@ -349,6 +361,48 @@ const batchDel = await res.json();
 check("批量删除 affected=2 且记录消失",
   res.status === 200 && batchDel.affected === 2 &&
   !db.mailboxes.some((b) => b.id === batchIds[1] || b.id === batchIds[3]));
+
+// 13. 更换链接：旧 token 失效、新 token 可用、已撤销恢复、新邮件继续入库
+res = await req(`/admin/api/mailboxes/${batchIds[0]}/reset`, { method: "POST", headers: auth });
+const reset1 = await res.json();
+check("更换链接返回新行", res.status === 200 && lineRe.test(reset1.line) &&
+  reset1.line.startsWith(db.mailboxes.find((b) => b.id === batchIds[0]).address + "----"));
+const resetToken = reset1.line.split("#")[1];
+res = await req("/api/code", { headers: { "X-Code-Token": batchBoxes[0].token } });
+check("更换后旧 token 取码返回 410", res.status === 410);
+res = await req("/api/code", { headers: { "X-Code-Token": resetToken } });
+check("更换后新 token 取码返回 200（已撤销恢复可用）", res.status === 200);
+rejected = null;
+const resetAddr = db.mailboxes.find((b) => b.id === batchIds[0]).address;
+const msgCountBefore = db.messages.filter((m) => m.mailbox_id === batchIds[0]).length;
+await worker.email(
+  { to: resetAddr, from: "noreply@service.test", headers: new Headers(),
+    raw: rawMail.replace(address, resetAddr),
+    setReject(reason) { rejected = reason; } },
+  env, {}
+);
+check("更换后新邮件继续入库", rejected === null &&
+  db.messages.filter((m) => m.mailbox_id === batchIds[0]).length === msgCountBefore + 1);
+res = await req("/api/code", { headers: { "X-Code-Token": resetToken } });
+check("新链接能看到更换后收到的验证码", (await res.json()).messages[0]?.code === "482913");
+
+// 14. 批量更换：返回 lines、旧链接失效、新链接可用
+res = await req("/admin/api/mailboxes/batch", {
+  method: "POST", headers: auth,
+  body: JSON.stringify({ action: "reset", ids: [batchIds[2], permBox.id] }),
+});
+const batchReset = await res.json();
+check("批量更换 affected=2 且返回 2 行新链接",
+  res.status === 200 && batchReset.affected === 2 && batchReset.lines.length === 2 &&
+  batchReset.lines.every((l) => lineRe.test(l)));
+res = await req("/api/code", { headers: { "X-Code-Token": batchBoxes[2].token } });
+check("批量更换后旧 token 返回 410", res.status === 410);
+res = await req("/api/code", { headers: { "X-Code-Token": permToken } });
+check("批量更换后永久邮箱旧 token 返回 410", res.status === 410);
+res = await req("/api/code", { headers: { "X-Code-Token": batchReset.lines[0].split("#")[1] } });
+check("批量更换后新 token 返回 200", res.status === 200);
+res = await req("/admin/api/mailboxes/999999/reset", { method: "POST", headers: auth });
+check("更换不存在的邮箱返回 404", res.status === 404);
 
 db.mailboxes.forEach((b) => (b.expires_at = Date.now() - 1000));
 let cronDone;
