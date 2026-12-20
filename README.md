@@ -523,7 +523,7 @@ curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
 node test.mjs
 ```
 
-用 mock D1 跑 50 项自测：登录、批量生成格式、token 只存哈希、收信入库、验证码提取、取码 API、过期 / 假 token 拒绝、延长、删除、批量操作、更换链接（旧失效/新可用/继续收信）、cron 清理。全部通过才建议部署。
+用 mock D1 跑 55 项自测：登录、批量生成格式、token 只存哈希、收信入库、验证码提取、取码 API、过期 / 假 token 拒绝、延长、删除、批量操作、更换链接（旧失效/新可用/继续收信）、页面内嵌脚本语法、数据库异常时登录与接口报错、cron 清理。全部通过才建议部署。
 
 ## 许可证
 

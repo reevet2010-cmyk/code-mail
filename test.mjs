@@ -429,6 +429,35 @@ res = await req("/admin/api/mailboxes", {
 check("未设置 API_KEY 时带 key 仍返回 401", res.status === 401);
 env.API_KEY = "test-api-key";
 
+// 16. 登录反馈与异常可见：数据库异常时登录仍返回明确结果，接口异常返回 JSON
+res = await req("/admin");
+const adminHtml = await res.text();
+check("后台页有登录中与超时提示", adminHtml.includes("登录中…") && adminHtml.includes("请求超时，请重试"));
+// 页面内嵌脚本必须能解析：模板字符串里未转义的 \n 曾让整段脚本语法错误、登录按钮无反应
+for (const pagePath of ["/admin", "/code"]) {
+  const pageHtml = await (await req(pagePath)).text();
+  const scripts = [...pageHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  let scriptsOk = scripts.length > 0;
+  for (const s of scripts) {
+    try { new Function(s); } catch { scriptsOk = false; }
+  }
+  check(`${pagePath} 页面内嵌脚本语法正确`, scriptsOk);
+}
+const brokenEnv = {
+  ...env,
+  DB: { prepare() { throw new Error("D1 unavailable"); } },
+};
+res = await worker.fetch(new Request(BASE + "/admin/api/login", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ password: "" }),
+}), brokenEnv, {});
+check("数据库异常时空密码登录仍返回 401", res.status === 401 && (await res.json()).error === "密码错误");
+res = await worker.fetch(new Request(BASE + "/admin/api/mailboxes", {
+  headers: { "X-API-Key": "test-api-key" },
+}), brokenEnv, {});
+check("数据库异常时接口返回 JSON 500", res.status === 500 && (await res.json()).error === "服务端错误，请稍后重试");
+
 db.mailboxes.forEach((b) => (b.expires_at = Date.now() - 1000));
 let cronDone;
 await worker.scheduled({}, env, { waitUntil: (p) => (cronDone = p) });
