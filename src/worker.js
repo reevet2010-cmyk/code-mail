@@ -183,6 +183,7 @@ function adminPage() {
       <div><label>有效期</label><select id="ttl">
         <option value="1">1 小时</option><option value="24" selected>1 天</option>
         <option value="168">7 天</option><option value="720">30 天</option>
+        <option value="permanent">永久</option>
         <option value="custom">自定义小时数</option></select></div>
       <div id="customWrap" hidden><label>自定义小时数</label><input type="number" id="customHours" value="48" min="1"></div>
     </div>
@@ -212,6 +213,7 @@ async function api(path,opts={}){
   return d;
 }
 function fmtRemain(ms){
+  if(ms>100*365*24*3600*1000)return'永久';
   if(ms<=0)return'已过期';
   const m=Math.floor(ms/60000),d=Math.floor(m/1440),h=Math.floor(m%1440/60),mm=m%60;
   return (d?d+'天':'')+(h?h+'小时':'')+mm+'分钟';
@@ -245,13 +247,24 @@ $('logoutBtn').onclick=async()=>{await api('/admin/api/logout',{method:'POST'});
 $('ttl').onchange=()=>{$('customWrap').hidden=$('ttl').value!=='custom';};
 $('genBtn').onclick=async()=>{
   try{
-    const ttlHours=$('ttl').value==='custom'?Number($('customHours').value):Number($('ttl').value);
+    const ttlHours=$('ttl').value==='custom'?Number($('customHours').value):($('ttl').value==='permanent'?-1:Number($('ttl').value));
     const d=await api('/admin/api/generate',{method:'POST',
       body:JSON.stringify({count:Number($('count').value),ttlHours})});
     $('output').value=d.lines.join('\\n');$('genErr').textContent='';await loadList();
   }catch(e){$('genErr').textContent=e.message;}
 };
-$('copyBtn').onclick=async()=>{await navigator.clipboard.writeText($('output').value);};
+async function copyText(t,btn){
+  const old=btn.textContent;
+  try{await navigator.clipboard.writeText(t);}
+  catch(e){
+    const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.focus();ta.select();
+    try{document.execCommand('copy');}catch(_){}
+    ta.remove();
+  }
+  btn.textContent='已复制 ✓';setTimeout(()=>{btn.textContent=old;},1500);
+}
+$('copyBtn').onclick=e=>copyText($('output').value,e.currentTarget);
 $('downloadBtn').onclick=()=>{
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([$('output').value],{type:'text/plain'}));
@@ -283,7 +296,7 @@ async function load(){
     const r=await fetch('/api/code',{headers:{'X-Code-Token':token}});
     const d=await r.json().catch(()=>({}));
     if(!r.ok){$('status').textContent=d.error||'链接已失效';$('bigCode').hidden=true;$('copyCode').hidden=true;return;}
-    $('status').textContent=d.address+' · 有效期至 '+new Date(d.expires_at).toLocaleString();
+    $('status').textContent=d.address+(d.expires_at-Date.now()>100*365*24*3600*1000?' · 永久有效':' · 有效期至 '+new Date(d.expires_at).toLocaleString());
     const withCode=d.messages.find(m=>m.code);
     latestCode=withCode?withCode.code:'';
     $('bigCode').hidden=!latestCode;$('copyCode').hidden=!latestCode;
@@ -304,7 +317,18 @@ async function load(){
     }
   }catch(e){$('status').textContent='加载失败，稍后自动重试';}
 }
-$('copyCode').onclick=async()=>{if(latestCode)await navigator.clipboard.writeText(latestCode);};
+async function copyText(t,btn){
+  const old=btn.textContent;
+  try{await navigator.clipboard.writeText(t);}
+  catch(e){
+    const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.focus();ta.select();
+    try{document.execCommand('copy');}catch(_){}
+    ta.remove();
+  }
+  btn.textContent='已复制 ✓';setTimeout(()=>{btn.textContent=old;},1500);
+}
+$('copyCode').onclick=e=>{if(latestCode)copyText(latestCode,e.currentTarget);};
 load();setInterval(load,5000);
 </script></body></html>`;
 }
@@ -336,14 +360,15 @@ async function handleGenerate(request, env) {
   if (!Number.isFinite(count) || count < 1 || count > 500) {
     return json({ error: "数量必须是 1-500" }, 400);
   }
-  if (!Number.isFinite(ttlHours) || ttlHours <= 0 || ttlHours > 24 * 365) {
+  // ttlHours = -1 表示永久有效
+  if (!Number.isFinite(ttlHours) || (ttlHours !== -1 && (ttlHours <= 0 || ttlHours > 24 * 365))) {
     return json({ error: "有效期不合法" }, 400);
   }
   const domain = (env.MAIL_DOMAIN || "").trim().toLowerCase();
   if (!domain) return json({ error: "服务端未设置 MAIL_DOMAIN" }, 500);
 
   const now = Date.now();
-  const expiresAt = now + Math.round(ttlHours * 3600 * 1000);
+  const expiresAt = ttlHours === -1 ? 253402300799000 : now + Math.round(ttlHours * 3600 * 1000);
   const origin = new URL(request.url).origin;
   const lines = [];
 
