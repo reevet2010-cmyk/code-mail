@@ -120,38 +120,319 @@ npx wrangler deploy
 
 ## API
 
-后台和取码页都由 API 驱动，可以直接用程序调用。
+后台和取码页都由 API 驱动，可以直接用程序调用。下面示例里的 `mail.example.com` 换成你部署的域名（如 `mail.你的域名`）。
 
-**鉴权**（后台接口 `/admin/api/*`，登录接口除外）：二选一——
-1. 先 `POST /admin/api/login` 拿会话 cookie（12 小时），后续请求带 cookie；
-2. 设置 `API_KEY` secret 后，请求头带 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`，免登录直接调用。
+### 通用说明
 
-设置 API Key：`npx wrangler secret put API_KEY`，或在 Cloudflare 控制台 Worker 设置 → 变量和密钥里添加密钥变量 `API_KEY`。key 自己生成一段足够长的随机字符串，不要写进代码仓库。
+- 所有接口的响应都是 JSON（`Content-Type: application/json; charset=utf-8`），成功时含 `"ok": true`；失败时格式为 `{"error": "错误说明"}`，状态码见各接口和文末汇总表。
+- 带请求体的接口请发 `Content-Type: application/json`，请求体为 JSON 对象；请求体不是合法 JSON 时按空对象处理，必填参数会因此校验失败返回 400。
+- 时间字段（`expires_at`、`created_at`、`received_at`）都是毫秒级 Unix 时间戳。永久邮箱的 `expires_at` 固定为 `253402300799000`（9999-12-31），判断永久可看它是否远大于当前时间。
+- `lines` / `line` 格式为一行一个 `邮箱地址----取码链接`，例如 `abc1234567@example.com----https://mail.example.com/code#<token>`。取码链接的域名取请求本身的域名（origin），用哪个域名调生成接口，链接就是哪个域名。
+- token 只在生成/更换的响应里出现这一次，数据库只存它的 SHA-256 哈希，丢了无法找回，只能更换链接。token 等同于该邮箱的只读凭证，请妥善保管，不要写进公开代码或日志。
+- 取码没有推送，靠轮询：建议每 5 秒调一次 `GET /api/code`（取码页就是这个间隔），拿到验证码后停止；长时间无邮件时可放慢到 10–30 秒，避免无谓请求。
 
-| 接口 | 方法 | 说明 |
+### 鉴权
+
+后台接口（`/admin/api/*`，登录接口除外）需要鉴权，二选一：
+
+1. **会话 cookie**：先 `POST /admin/api/login` 用管理员密码登录，响应 `Set-Cookie` 给出 `cm_session`（HttpOnly、Secure、SameSite=Lax），有效期 12 小时，后续请求带上该 cookie。登出调 `POST /admin/api/logout`，服务端会下发清除 cookie 的响应头（会话本身是无状态签名，旧 cookie 在过期前技术上仍可用，介意的话改 `SESSION_SECRET`/`ADMIN_PASSWORD` 可使全部会话失效）。
+2. **API Key**：设置 `API_KEY` secret 后，请求头带 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 即可免登录调用。两个头都带时以 `X-API-Key` 为准。校验是常数时间比较（先 SHA-256 再逐字节比）。
+
+设置 API Key：`npx wrangler secret put API_KEY`，或在 Cloudflare 控制台 Worker 设置 → 变量和密钥里添加密钥变量 `API_KEY`。key 自己生成一段足够长的随机字符串，不要写进代码仓库。**未设置 `API_KEY` 时**，带任何 key 都会被忽略，只能用 cookie 鉴权；key 错误时也会回落到 cookie 校验，两者都没有则返回 401 `{"error":"未登录"}`。
+
+取码接口 `GET /api/code` 不用后台鉴权，凭请求头里的取码 token 访问（见下）。
+
+### 接口一览
+
+| 接口 | 方法 | 鉴权 | 说明 |
+|---|---|---|---|
+| `/api/code` | GET | 取码 token | 查某邮箱的邮件和验证码 |
+| `/admin/api/login` | POST | 无 | 管理员密码登录，拿会话 cookie |
+| `/admin/api/logout` | POST | 后台 | 登出，清除 cookie |
+| `/admin/api/generate` | POST | 后台 | 批量生成邮箱+取码链接 |
+| `/admin/api/mailboxes` | GET | 后台 | 邮箱列表 |
+| `/admin/api/mailboxes/:id/reset` | POST | 后台 | 更换链接（旧链接失效） |
+| `/admin/api/mailboxes/:id/extend` | POST | 后台 | 延长有效期 |
+| `/admin/api/mailboxes/:id` | DELETE | 后台 | 删除邮箱及其邮件 |
+| `/admin/api/mailboxes/batch` | POST | 后台 | 批量更换/删除/延长 |
+
+### GET /api/code — 取码
+
+凭取码 token 读取对应邮箱的邮件（最新 50 封，按接收时间倒序）和自动提取的验证码。
+
+请求头：
+
+| 头 | 必填 | 说明 |
 |---|---|---|
-| `/api/code` | GET | 取码：请求头 `X-Code-Token: <token>`，返回邮箱、有效期、邮件列表（含提取的验证码）；链接失效返回 410 |
-| `/admin/api/login` | POST | `{password}` 登录，返回会话 cookie |
-| `/admin/api/generate` | POST | `{count, ttlHours}` 批量生成，`ttlHours=-1` 为永久，返回 `lines`（一行一个 `邮箱----链接`） |
-| `/admin/api/mailboxes` | GET | 邮箱列表（状态、到期时间、收信数） |
-| `/admin/api/mailboxes/:id/reset` | POST | 更换链接，返回新行 `line`，旧链接立即失效 |
-| `/admin/api/mailboxes/:id/extend` | POST | `{hours}` 延长有效期 |
-| `/admin/api/mailboxes/:id` | DELETE | 删除邮箱及其邮件 |
-| `/admin/api/mailboxes/batch` | POST | `{action: "reset"\|"delete"\|"extend", ids: [...], hours}` 批量操作，reset 返回 `lines` |
+| `X-Code-Token` | 是 | 取码链接 `#` 后面的 token 原文 |
 
-示例（用 API Key 生成 10 个 1 天有效期的邮箱）：
+成功响应（200）：
+
+```json
+{
+  "ok": true,
+  "address": "abc1234567@example.com",
+  "expires_at": 1798761600000,
+  "messages": [
+    {
+      "id": 12,
+      "sender": "Meta <notification@email.meta.com>",
+      "subject": "你的验证码",
+      "body": "你的验证码是 123456，10 分钟内有效。",
+      "code": "123456",
+      "received_at": 1798675200000
+    }
+  ]
+}
+```
+
+- `messages[].code` 是自动提取的验证码，提取不到时为 `null`，此时看 `body` 全文；`body` 是纯文本（HTML 邮件已转文本，附件不保存），最长 20000 字符。
+- 还没收到邮件时 `messages` 为空数组，继续轮询即可。
+
+错误：未带 token 返回 410 `{"error":"链接已失效"}`；token 不存在、邮箱已过期或已被撤销（旧数据）返回 410 `{"error":"链接已失效（过期、已撤销或不存在）"}`。更换链接后旧 token 同样返回 410。
 
 ```bash
+curl https://mail.example.com/api/code -H "X-Code-Token: <token>"
+```
+
+### POST /admin/api/login — 登录
+
+请求体：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `password` | string | 是 | 管理员密码（`ADMIN_PASSWORD`） |
+
+成功响应（200）：`{"ok": true}`，并带 `Set-Cookie: cm_session=...`（12 小时）。用 curl 时加 `-c cookies.txt` 保存、后续请求加 `-b cookies.txt`。
+
+错误：密码错误返回 401 `{"error":"密码错误"}`；同一 IP 10 分钟内失败满 10 次后返回 429 `{"error":"登录失败次数过多，请稍后再试"}`（内存计数，实例间不共享）；服务端未设置 `ADMIN_PASSWORD` 返回 500。
+
+```bash
+curl -X POST https://mail.example.com/admin/api/login \
+  -H "Content-Type: application/json" \
+  -d '{"password":"<管理员密码>"}' -c cookies.txt
+```
+
+### POST /admin/api/logout — 登出
+
+无请求体。成功响应（200）：`{"ok": true}`，并下发清除 `cm_session` 的 `Set-Cookie`。未鉴权调用返回 401。
+
+```bash
+curl -X POST https://mail.example.com/admin/api/logout -b cookies.txt
+```
+
+### POST /admin/api/generate — 批量生成
+
+一次生成一批邮箱地址和一对一取码链接，同一批共用同一个到期时间。
+
+请求体：
+
+| 参数 | 类型 | 必填 | 范围/说明 |
+|---|---|---|---|
+| `count` | number | 是 | 1–500，小数会被向下取整 |
+| `ttlHours` | number | 是 | 有效期小时数：大于 0 且不超过 8760（365 天），可为小数；`-1` 表示永久有效。常用值：`1`=1 小时、`24`=1 天、`168`=7 天、`720`=30 天 |
+
+成功响应（200）：
+
+```json
+{
+  "ok": true,
+  "lines": [
+    "abc1234567@example.com----https://mail.example.com/code#<token>",
+    "xyz9876543@example.com----https://mail.example.com/code#<token>"
+  ],
+  "expires_at": 1798761600000
+}
+```
+
+邮箱前缀为 10 位小写字母+数字随机串；`lines` 长度等于 `count`，token 只在这次响应里出现，请立即保存。
+
+错误：`count` 不在 1–500 返回 400 `{"error":"数量必须是 1-500"}`；`ttlHours` 不合法返回 400 `{"error":"有效期不合法"}`；未鉴权 401；服务端未设置 `MAIL_DOMAIN` 返回 500；极小概率随机前缀/token 反复冲突生成失败返回 500，响应里带已生成的 `lines`，可重试补齐。
+
+```bash
+# 用 API Key 生成 10 个 1 天有效期的邮箱
 curl -X POST https://mail.example.com/admin/api/generate \
   -H "X-API-Key: <你的 API_KEY>" \
   -H "Content-Type: application/json" \
   -d '{"count":10,"ttlHours":24}'
+
+# 生成 5 个永久邮箱
+curl -X POST https://mail.example.com/admin/api/generate \
+  -H "X-API-Key: <你的 API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"count":5,"ttlHours":-1}'
 ```
 
-取码示例（token 是取码链接 `#` 后面的部分）：
+### GET /admin/api/mailboxes — 邮箱列表
+
+无参数，返回全部邮箱（按创建时间倒序），含已过期/已撤销的（过期邮箱每小时被 cron 清理，清理前仍会出现在列表里）。
+
+成功响应（200）：
+
+```json
+{
+  "ok": true,
+  "mailboxes": [
+    {
+      "id": 3,
+      "address": "abc1234567@example.com",
+      "expires_at": 253402300799000,
+      "revoked": 0,
+      "created_at": 1798675200000,
+      "message_count": 2
+    }
+  ]
+}
+```
+
+字段说明：`id` 是后续更换/延长/删除/批量操作用的邮箱 ID；`revoked` 为 1 表示旧版撤销状态（新版前端已改用更换链接）；`message_count` 是该邮箱已入库邮件数。列表不返回 token（数据库里只有哈希）。
+
+错误：未鉴权 401。
 
 ```bash
-curl https://mail.example.com/api/code -H "X-Code-Token: <token>"
+curl https://mail.example.com/admin/api/mailboxes -H "X-API-Key: <你的 API_KEY>"
+```
+
+### POST /admin/api/mailboxes/:id/reset — 更换链接
+
+邮箱地址不变、已收邮件保留、新邮件继续入库，只换 token：旧链接立即失效，响应给出新行。已撤销的旧邮箱更换后恢复可用；已过期的邮箱更换后链接仍因过期不可用，需要先延长有效期。
+
+路径参数：`id` 为邮箱 ID（正整数，来自列表接口）。无请求体。
+
+成功响应（200）：
+
+```json
+{"ok": true, "line": "abc1234567@example.com----https://mail.example.com/code#<新token>"}
+```
+
+错误：邮箱不存在返回 404 `{"error":"邮箱不存在"}`；未鉴权 401。
+
+```bash
+curl -X POST https://mail.example.com/admin/api/mailboxes/3/reset \
+  -H "X-API-Key: <你的 API_KEY>"
+```
+
+### POST /admin/api/mailboxes/:id/extend — 延长有效期
+
+在原到期时间上加 `hours` 小时；已过期的从当前时间起算（相当于复活并续期）。永久邮箱延长后到期时间仍远超当前时间，实际仍是永久。
+
+请求体：
+
+| 参数 | 类型 | 必填 | 范围/说明 |
+|---|---|---|---|
+| `hours` | number | 是 | 大于 0，可为小数；单个延长接口不设上限，批量延长的上限是 8760 |
+
+成功响应（200）：`{"ok": true, "expires_at": 1798848000000}`（新的到期时间戳）。
+
+错误：`hours` 不合法返回 400 `{"error":"延长时长不合法"}`；邮箱不存在返回 404；未鉴权 401。
+
+```bash
+curl -X POST https://mail.example.com/admin/api/mailboxes/3/extend \
+  -H "X-API-Key: <你的 API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"hours":168}'
+```
+
+### DELETE /admin/api/mailboxes/:id — 删除邮箱
+
+立即删除该邮箱及其全部邮件，不可恢复，取码链接随之失效。无请求体。
+
+成功响应（200）：`{"ok": true}`。邮箱本来就不存在时也返回成功（幂等）。未鉴权返回 401。
+
+```bash
+curl -X DELETE https://mail.example.com/admin/api/mailboxes/3 \
+  -H "X-API-Key: <你的 API_KEY>"
+```
+
+### POST /admin/api/mailboxes/batch — 批量操作
+
+对一批邮箱做同一种操作：更换链接、删除或延长。
+
+请求体：
+
+| 参数 | 类型 | 必填 | 范围/说明 |
+|---|---|---|---|
+| `action` | string | 是 | `"reset"` 更换链接 / `"delete"` 删除 / `"extend"` 延长 |
+| `ids` | number[] | 是 | 1–500 个正整数（邮箱 ID），重复 ID 会自动去重 |
+| `hours` | number | 仅 extend 必填 | 大于 0 且不超过 8760，可为小数 |
+
+成功响应（200）按 action 不同：
+
+- `reset`：`{"ok": true, "affected": 2, "lines": ["地址----新链接", "..."]}`，`lines` 与成功更换的邮箱一一对应（不存在的 ID 跳过，不计入 `affected`）。
+- `delete`：`{"ok": true, "affected": 2}`，`affected` 是实际删除的邮箱数（连同其邮件一起删）。
+- `extend`：`{"ok": true, "affected": 2}`，`affected` 是实际延长的邮箱数；已过期从当前时间起算，永久邮箱保持不变（仍计入 affected）。
+
+错误：`action` 不合法返回 400 `{"error":"批量操作不合法"}`；`ids` 不是 1–500 个正整数返回 400 `{"error":"ids 必须是 1-500 个正整数"}`；extend 时 `hours` 不合法返回 400 `{"error":"延长时长不合法"}`；未鉴权 401。ID 不存在不报错，只是 `affected` 相应减少。
+
+```bash
+# 批量更换链接
+curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
+  -H "X-API-Key: <你的 API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"reset","ids":[3,4,5]}'
+
+# 批量延长 7 天
+curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
+  -H "X-API-Key: <你的 API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"extend","ids":[3,4,5],"hours":168}'
+
+# 批量删除
+curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
+  -H "X-API-Key: <你的 API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"delete","ids":[3,4,5]}'
+```
+
+### 状态码汇总
+
+| 状态码 | 何时出现 |
+|---|---|
+| 200 | 成功，响应含 `"ok": true` |
+| 400 | 参数不合法：`count`/`ttlHours`/`ids`/`hours`/`action` 超出范围或类型不对 |
+| 401 | 后台接口未鉴权（无 cookie、cookie 过期、API Key 错误或未设置），或登录密码错误 |
+| 404 | 邮箱 ID 不存在（更换/延长），或路径/方法不存在 |
+| 410 | 取码 token 缺失、不存在、邮箱已过期/已撤销（链接失效） |
+| 429 | 登录失败过于频繁（同 IP 10 分钟内失败 10 次） |
+| 500 | 服务端配置缺失（未设置 `ADMIN_PASSWORD`/`MAIL_DOMAIN`）或生成冲突重试耗尽 |
+
+### 给 AI 的使用说明
+
+想让 AI 助手（Muse、Cursor、Muse 等）直接操作你的 code-mail，把下面这段复制给它，替换域名和 API Key 即可：
+
+```text
+你可以用 API 操作我的链接取码邮箱系统 code-mail，信息如下：
+
+- Base URL：https://mail.example.com（换成我的实际域名）
+- 鉴权：所有后台接口请求头带 X-API-Key: <我的 API_KEY>（不要把这个 key 写进任何公开代码、仓库或日志，也不要转发给第三方）
+
+常用操作：
+1. 生成邮箱：POST /admin/api/generate，JSON 体 {"count":10,"ttlHours":24}
+   count 1-500；ttlHours 是有效期小时数（1=1小时，24=1天，168=7天，720=30天），-1 表示永久。
+   响应 lines 数组一行一个「邮箱地址----取码链接」，把邮箱和链接成对保存，token 只出现这一次。
+2. 取验证码：从取码链接的 # 后面取出 token，每 5 秒轮询
+   GET /api/code，请求头 X-Code-Token: <token>
+   响应 messages 数组按时间倒序，最新一封的 code 字段就是验证码（为 null 时看 body 全文）；
+   messages 为空说明还没收到，继续轮询，拿到后停止。
+3. 邮箱列表：GET /admin/api/mailboxes，返回 id、address、expires_at（毫秒时间戳，
+   253402300799000 表示永久）、message_count。
+4. 更换链接：POST /admin/api/mailboxes/{id}/reset，旧链接立即失效，响应 line 是新行；
+   邮箱地址不变、邮件保留。
+5. 延长有效期：POST /admin/api/mailboxes/{id}/extend，JSON 体 {"hours":168}。
+6. 删除邮箱：DELETE /admin/api/mailboxes/{id}，连同邮件一起删，不可恢复，删前先跟我确认。
+7. 批量操作：POST /admin/api/mailboxes/batch，
+   JSON 体 {"action":"reset"|"delete"|"extend","ids":[1,2,3],"hours":168}
+   ids 1-500 个；reset 返回 lines，delete/extend 返回 affected 数量。
+
+错误处理：
+- 401：API Key 不对或没带，检查请求头，不要反复重试猜 key。
+- 400：参数超出范围（count/ttlHours/ids/hours），按上面范围修正后重试。
+- 410：取码链接失效（过期或已被更换），不要继续轮询；需要的话用 reset 换新链接，
+  或重新生成邮箱。
+- 404：邮箱 id 不存在，先调列表接口确认 id。
+
+安全边界：API Key 和取码 token 都是凭证，只用于调用上面接口，不外泄、不写进公开代码；
+删除和批量删除前先向我确认数量和范围。
 ```
 
 ## AI 安装方法
