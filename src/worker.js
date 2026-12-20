@@ -329,11 +329,15 @@ api('/admin/api/mailboxes').then(()=>showPanel()).catch(()=>{});
 function codePage() {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
-<title>取码</title><style>${PAGE_CSS}</style></head><body><div class="wrap">
-<h1>验证码</h1>
+<title>邮箱验证码</title><style>${PAGE_CSS}</style></head><body><div class="wrap">
+<h1>邮箱验证码</h1>
 <div class="card" id="statusCard"><p class="muted" id="status">加载中…</p>
 <div class="code" id="bigCode" hidden></div>
-<p><button id="copyCode" hidden>复制验证码</button></p></div>
+<p><button id="copyCode" hidden>复制验证码</button></p>
+<p id="mailSource" hidden></p>
+<p id="mailTime" hidden></p>
+<p class="muted" id="updatedAt"></p>
+<p class="muted">请妥善保管链接，持有链接即可查询此邮箱验证码；链接过期、被撤销或删除后失效。</p></div>
 <div id="messages"></div>
 </div>
 <script>
@@ -345,12 +349,18 @@ async function load(){
   try{
     const r=await fetch('/api/code',{headers:{'X-Code-Token':token}});
     const d=await r.json().catch(()=>({}));
-    if(!r.ok){$('status').textContent=d.error||'链接已失效';$('bigCode').hidden=true;$('copyCode').hidden=true;return;}
+    if(!r.ok){$('status').textContent=d.error||'链接已失效';$('bigCode').hidden=true;$('copyCode').hidden=true;$('mailSource').hidden=true;$('mailTime').hidden=true;return;}
     $('status').textContent=d.address+(d.expires_at-Date.now()>100*365*24*3600*1000?' · 永久有效':' · 有效期至 '+new Date(d.expires_at).toLocaleString());
     const withCode=d.messages.find(m=>m.code);
     latestCode=withCode?withCode.code:'';
     $('bigCode').hidden=!latestCode;$('copyCode').hidden=!latestCode;
     $('bigCode').textContent=latestCode||'';
+    $('mailSource').hidden=!withCode;$('mailTime').hidden=!withCode;
+    if(withCode){
+      $('mailSource').textContent='邮件来源：'+(withCode.sender||'');
+      $('mailTime').textContent='接收时间：'+new Date(withCode.received_at).toLocaleString();
+    }
+    $('updatedAt').textContent='已更新 · '+new Date().toLocaleTimeString('zh-CN',{hour12:false})+' · 每 5 秒自动刷新';
     const box=$('messages');box.textContent='';
     if(!d.messages.length){
       const c=document.createElement('div');c.className='card';
