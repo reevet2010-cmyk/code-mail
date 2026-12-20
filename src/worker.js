@@ -205,7 +205,7 @@ function adminPage() {
     <div style="text-align:right"><button class="ghost small" id="refreshBtn">刷新</button></div></div>
     <div class="batchbar">
       <span class="muted" id="batchCount">已选 0 个</span>
-      <button class="ghost small" id="batchRevoke" disabled>批量撤销</button>
+      <button class="ghost small" id="batchReset" disabled>批量更换</button>
       <button class="ghost small" id="batchExtend1" disabled>批量 +1天</button>
       <button class="ghost small" id="batchExtend7" disabled>批量 +7天</button>
       <button class="danger small" id="batchDelete" disabled>批量删除</button>
@@ -232,7 +232,7 @@ function fmtRemain(ms){
 const selected=new Set();
 function updateBatchBar(){
   $('batchCount').textContent='已选 '+selected.size+' 个';
-  for(const id of['batchRevoke','batchExtend1','batchExtend7','batchDelete'])
+  for(const id of['batchReset','batchExtend1','batchExtend7','batchDelete'])
     $(id).disabled=selected.size===0;
   const boxes=[...document.querySelectorAll('.rowCheck')];
   const all=$('selectAll');
@@ -243,8 +243,12 @@ async function batchAction(action,hours,confirmText){
   if(!selected.size){alert('请先勾选邮箱');return;}
   if(confirmText&&!confirm(confirmText.replace('{n}',selected.size)))return;
   try{
-    await api('/admin/api/mailboxes/batch',{method:'POST',
+    const d=await api('/admin/api/mailboxes/batch',{method:'POST',
       body:JSON.stringify({action,ids:[...selected],hours})});
+    if(d.lines&&d.lines.length){
+      $('output').value=d.lines.join('\n');
+      $('genErr').textContent='已更换 '+d.lines.length+' 个链接，旧链接已失效，新链接在上方输出框，请及时保存。';
+    }
     selected.clear();
     await loadList();
   }catch(e){alert(e.message);}
@@ -266,7 +270,11 @@ async function loadList(){
     const td=document.createElement('td');
     const mk=(label,cls,fn)=>{const btn=document.createElement('button');btn.textContent=label;
       btn.className='small '+cls;btn.onclick=async()=>{try{await fn();loadList();}catch(e){alert(e.message);}};td.appendChild(btn);};
-    if(!b.revoked)mk('撤销','ghost',()=>api('/admin/api/mailboxes/'+b.id+'/revoke',{method:'POST'}));
+    mk('更换链接','ghost',async()=>{
+      const d=await api('/admin/api/mailboxes/'+b.id+'/reset',{method:'POST'});
+      $('output').value=d.line;
+      $('genErr').textContent='已更换链接，旧链接已失效，新链接在上方输出框，请及时保存。邮箱地址不变，新邮件继续入库。';
+    });
     mk('+1天','ghost',()=>api('/admin/api/mailboxes/'+b.id+'/extend',{method:'POST',body:JSON.stringify({hours:24})}));
     mk('+7天','ghost',()=>api('/admin/api/mailboxes/'+b.id+'/extend',{method:'POST',body:JSON.stringify({hours:168})}));
     mk('删除','danger',()=>{if(confirm('删除 '+b.address+' 及其邮件？'))return api('/admin/api/mailboxes/'+b.id,{method:'DELETE'});});
@@ -317,7 +325,7 @@ $('selectAll').onchange=e=>{
   }
   updateBatchBar();
 };
-$('batchRevoke').onclick=()=>batchAction('revoke',undefined,'撤销选中的 {n} 个邮箱？链接将立即失效。');
+$('batchReset').onclick=()=>batchAction('reset',undefined,'更换选中的 {n} 个邮箱的链接？旧链接将立即失效，新链接填入上方输出框，邮箱地址不变、新邮件继续入库。');
 $('batchExtend1').onclick=()=>batchAction('extend',24);
 $('batchExtend7').onclick=()=>batchAction('extend',168);
 $('batchDelete').onclick=()=>batchAction('delete',undefined,'删除选中的 {n} 个邮箱及其全部邮件？不可恢复。');
@@ -337,7 +345,7 @@ function codePage() {
 <p id="mailSource" hidden></p>
 <p id="mailTime" hidden></p>
 <p class="muted" id="updatedAt"></p>
-<p class="muted">请妥善保管链接，持有链接即可查询此邮箱验证码；链接过期、被撤销或删除后失效。</p></div>
+<p class="muted">请妥善保管链接，持有链接即可查询此邮箱验证码；链接过期、更换链接后旧链接、或删除后失效。</p></div>
 <div id="messages"></div>
 </div>
 <script>
@@ -468,7 +476,33 @@ async function handleList(env) {
   return json({ ok: true, mailboxes: results || [] });
 }
 
+// 更换链接：邮箱地址不变、邮件保留，只换 token；旧链接立即失效。
+// 已撤销的旧邮箱重置后恢复可用（revoked 清零），新邮件继续入库。
+async function resetMailboxLink(env, id, origin) {
+  const row = await env.DB.prepare("SELECT * FROM mailboxes WHERE id = ?").bind(id).first();
+  if (!row) return null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const token = randomToken();
+    const tokenHash = await sha256Hex(token);
+    try {
+      await env.DB.prepare("UPDATE mailboxes SET token_hash = ?, revoked = 0 WHERE id = ?")
+        .bind(tokenHash, id)
+        .run();
+      return `${row.address}----${origin}/code#${token}`;
+    } catch (err) {
+      if (!/unique|constraint/i.test(String(err && err.message))) throw err;
+    }
+  }
+  return null;
+}
+
 async function handleMailboxAction(request, env, id, action) {
+  if (action === "reset") {
+    const origin = new URL(request.url).origin;
+    const line = await resetMailboxLink(env, id, origin);
+    if (!line) return json({ error: "邮箱不存在" }, 404);
+    return json({ ok: true, line });
+  }
   if (action === "revoke") {
     await env.DB.prepare("UPDATE mailboxes SET revoked = 1 WHERE id = ?").bind(id).run();
     return json({ ok: true });
@@ -498,7 +532,7 @@ const PERMANENT_EXPIRES_AT = 253402300799000;
 async function handleBatchAction(request, env) {
   const body = await request.json().catch(() => ({}));
   const { action } = body;
-  if (!["revoke", "delete", "extend"].includes(action)) {
+  if (!["revoke", "delete", "extend", "reset"].includes(action)) {
     return json({ error: "批量操作不合法" }, 400);
   }
   if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 500 ||
@@ -513,6 +547,15 @@ async function handleBatchAction(request, env) {
       `UPDATE mailboxes SET revoked = 1 WHERE id IN (${placeholders}) AND revoked = 0`
     ).bind(...ids).run();
     return json({ ok: true, affected: r.meta?.changes ?? 0 });
+  }
+  if (action === "reset") {
+    const origin = new URL(request.url).origin;
+    const lines = [];
+    for (const id of ids) {
+      const line = await resetMailboxLink(env, id, origin);
+      if (line) lines.push(line);
+    }
+    return json({ ok: true, affected: lines.length, lines });
   }
   if (action === "delete") {
     await env.DB.prepare(
@@ -780,7 +823,7 @@ async function handleFetch(request, env) {
     if (path === "/admin/api/mailboxes/batch" && request.method === "POST") {
       return handleBatchAction(request, env);
     }
-    const m = path.match(/^\/admin\/api\/mailboxes\/(\d+)(?:\/(revoke|extend))?$/);
+    const m = path.match(/^\/admin\/api\/mailboxes\/(\d+)(?:\/(revoke|extend|reset))?$/);
     if (m) {
       const id = Number(m[1]);
       if (m[2] && request.method === "POST") return handleMailboxAction(request, env, id, m[2]);
