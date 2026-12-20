@@ -15,6 +15,7 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS mailboxes (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
      address TEXT NOT NULL UNIQUE,
+     token TEXT,
      token_hash TEXT NOT NULL UNIQUE,
      expires_at INTEGER NOT NULL,
      revoked INTEGER NOT NULL DEFAULT 0,
@@ -39,6 +40,13 @@ function ensureSchema(env) {
     schemaReady = (async () => {
       for (const sql of SCHEMA_STATEMENTS) {
         await env.DB.prepare(sql).run();
+      }
+      // 旧库迁移：token 明文列（新库建表时已有）。旧邮箱此列为空，
+      // 无法从哈希反推，点「更换链接」或新生成后才有完整链接可显示。
+      try {
+        await env.DB.prepare("ALTER TABLE mailboxes ADD COLUMN token TEXT").run();
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err && err.message))) throw err;
       }
     })().catch((err) => {
       schemaReady = null;
@@ -174,6 +182,8 @@ const PAGE_CSS = `
   .batchbar .muted{font-size:13px}
   input[type=checkbox]{width:auto;padding:0;cursor:pointer}
   table{width:100%;border-collapse:collapse;font-size:13px} th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #eee;vertical-align:top}
+  .tablewrap{overflow-x:auto} .linkcell{min-width:240px;max-width:380px;word-break:break-all;font-size:12px}
+  .linkcell a{color:#1877f2;text-decoration:none} .linkcell button{margin-top:6px}
   .muted{color:#777;font-size:12px} .err{color:#c00} .ok{color:#0a7d2c}
   .code{font-size:40px;font-weight:700;letter-spacing:4px;margin:8px 0;word-break:break-all}
   pre{white-space:pre-wrap;word-break:break-word;background:#f7f8fa;border-radius:8px;padding:10px;font-size:13px}
@@ -183,7 +193,7 @@ const PAGE_CSS = `
 function adminPage() {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
-<title>链接取码邮箱 · 后台</title><style>${PAGE_CSS}</style></head><body><div class="wrap">
+<title>链接取码邮箱 · 后台</title><style>${PAGE_CSS}</style></head><body><div class="wrap" style="max-width:1180px">
 <h1>链接取码邮箱 · 后台</h1>
 
 <div class="card" id="loginCard">
@@ -209,7 +219,7 @@ function adminPage() {
        <button class="ghost" id="downloadBtn">导出 txt</button>
        <button class="ghost" id="logoutBtn">退出登录</button></p>
     <textarea id="output" readonly placeholder="生成结果：一行一个 邮箱----取码链接"></textarea>
-    <p class="muted">链接只在生成时显示一次（数据库只存 token 哈希），请及时保存。</p>
+    <p class="muted">token 会存入数据库，邮箱列表里可随时查看、对比和复制完整取码链接；旧邮箱未存 token，点「更换链接」后即可显示。拿到链接即可看码，请保管好后台密码和 API Key。</p>
     <p class="err" id="genErr"></p>
   </div>
 
@@ -223,8 +233,8 @@ function adminPage() {
       <button class="ghost small" id="batchExtend7" disabled>批量 +7天</button>
       <button class="danger small" id="batchDelete" disabled>批量删除</button>
     </div>
-    <table><thead><tr><th><input type="checkbox" id="selectAll" title="全选"></th><th>邮箱</th><th>状态</th><th>剩余时间</th><th>收信数</th><th>操作</th></tr></thead>
-    <tbody id="listBody"></tbody></table>
+    <div class="tablewrap"><table><thead><tr><th><input type="checkbox" id="selectAll" title="全选"></th><th>邮箱</th><th>取码链接</th><th>状态</th><th>剩余时间</th><th>收信数</th><th>操作</th></tr></thead>
+    <tbody id="listBody"></tbody></table></div>
   </div>
 </div>
 </div>
@@ -267,7 +277,7 @@ async function batchAction(action,hours,confirmText){
       body:JSON.stringify({action,ids:[...selected],hours})});
     if(d.lines&&d.lines.length){
       $('output').value=d.lines.join('\\n');
-      $('genErr').textContent='已更换 '+d.lines.length+' 个链接，旧链接已失效，新链接在上方输出框，请及时保存。';
+      $('genErr').textContent='已更换 '+d.lines.length+' 个链接，旧链接已失效，新链接在上方输出框和下方列表里。';
     }
     selected.clear();
     await loadList();
@@ -285,7 +295,20 @@ async function loadList(){
     check.onchange=()=>{check.checked?selected.add(b.id):selected.delete(b.id);updateBatchBar();};
     checkTd.appendChild(check);tr.appendChild(checkTd);
     const status=b.revoked?'已撤销':(b.expires_at<=Date.now()?'已过期':'有效');
-    const cells=[b.address,status,fmtRemain(b.expires_at-Date.now()),String(b.message_count)];
+    const addrTd=document.createElement('td');addrTd.textContent=b.address;tr.appendChild(addrTd);
+    const linkTd=document.createElement('td');linkTd.className='linkcell';
+    if(b.url){
+      const a=document.createElement('a');a.href=b.url;a.target='_blank';a.rel='noopener';a.textContent=b.url;
+      linkTd.appendChild(a);
+      const cp=document.createElement('button');cp.textContent='复制链接';cp.className='small ghost';
+      cp.onclick=()=>copyText(b.line||b.url,cp);
+      linkTd.appendChild(document.createElement('br'));linkTd.appendChild(cp);
+    }else{
+      linkTd.textContent='旧邮箱未存 token，点「更换链接」后显示';
+      linkTd.classList.add('muted');
+    }
+    tr.appendChild(linkTd);
+    const cells=[status,fmtRemain(b.expires_at-Date.now()),String(b.message_count)];
     for(const c of cells){const td=document.createElement('td');td.textContent=c;tr.appendChild(td);}
     const td=document.createElement('td');
     const mk=(label,cls,fn)=>{const btn=document.createElement('button');btn.textContent=label;
@@ -293,7 +316,7 @@ async function loadList(){
     mk('更换链接','ghost',async()=>{
       const d=await api('/admin/api/mailboxes/'+b.id+'/reset',{method:'POST'});
       $('output').value=d.line;
-      $('genErr').textContent='已更换链接，旧链接已失效，新链接在上方输出框，请及时保存。邮箱地址不变，新邮件继续入库。';
+      $('genErr').textContent='已更换链接，旧链接已失效，新链接在上方输出框和下方列表里。邮箱地址不变，新邮件继续入库。';
     });
     mk('+1天','ghost',()=>api('/admin/api/mailboxes/'+b.id+'/extend',{method:'POST',body:JSON.stringify({hours:24})}));
     mk('+7天','ghost',()=>api('/admin/api/mailboxes/'+b.id+'/extend',{method:'POST',body:JSON.stringify({hours:168})}));
@@ -472,9 +495,9 @@ async function handleGenerate(request, env) {
       const tokenHash = await sha256Hex(token);
       try {
         await env.DB.prepare(
-          "INSERT INTO mailboxes (address, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, 0, ?)"
+          "INSERT INTO mailboxes (address, token, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, 0, ?)"
         )
-          .bind(address, tokenHash, expiresAt, now)
+          .bind(address, token, tokenHash, expiresAt, now)
           .run();
         lines.push(`${address}----${origin}/code#${token}`);
         inserted = true;
@@ -488,16 +511,22 @@ async function handleGenerate(request, env) {
   return json({ ok: true, lines, expires_at: expiresAt });
 }
 
-async function handleList(env) {
+async function handleList(request, env) {
+  const origin = new URL(request.url).origin;
   const { results } = await env.DB.prepare(
-    `SELECT m.id, m.address, m.expires_at, m.revoked, m.created_at,
+    `SELECT m.id, m.address, m.token, m.expires_at, m.revoked, m.created_at,
             COUNT(msg.id) AS message_count
        FROM mailboxes m
        LEFT JOIN messages msg ON msg.mailbox_id = m.id
       GROUP BY m.id
       ORDER BY m.created_at DESC, m.id DESC`
   ).all();
-  return json({ ok: true, mailboxes: results || [] });
+  const mailboxes = (results || []).map((row) => {
+    const token = row.token || null;
+    const url = token ? `${origin}/code#${token}` : null;
+    return { ...row, token, url, line: url ? `${row.address}----${url}` : null };
+  });
+  return json({ ok: true, mailboxes });
 }
 
 // 更换链接：邮箱地址不变、邮件保留，只换 token；旧链接立即失效。
@@ -509,8 +538,8 @@ async function resetMailboxLink(env, id, origin) {
     const token = randomToken();
     const tokenHash = await sha256Hex(token);
     try {
-      await env.DB.prepare("UPDATE mailboxes SET token_hash = ?, revoked = 0 WHERE id = ?")
-        .bind(tokenHash, id)
+      await env.DB.prepare("UPDATE mailboxes SET token = ?, token_hash = ?, revoked = 0 WHERE id = ?")
+        .bind(token, tokenHash, id)
         .run();
       return `${row.address}----${origin}/code#${token}`;
     } catch (err) {
@@ -843,7 +872,7 @@ async function handleFetchInner(request, env) {
       return handleGenerate(request, env);
     }
     if (path === "/admin/api/mailboxes" && request.method === "GET") {
-      return handleList(env);
+      return handleList(request, env);
     }
     if (path === "/admin/api/mailboxes/batch" && request.method === "POST") {
       return handleBatchAction(request, env);
