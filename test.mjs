@@ -1,0 +1,268 @@
+// 本地自测：mock D1（内存实现 prepare/bind/run/all/first 最小子集）+ mock env
+// 运行：node test.mjs
+import worker from "./src/worker.js";
+
+class MockStatement {
+  constructor(db, sql) {
+    this.db = db;
+    this.sql = sql.replace(/\s+/g, " ").trim();
+    this.args = [];
+  }
+  bind(...args) {
+    this.args = args;
+    return this;
+  }
+  async run() {
+    return this.db.execute(this.sql, this.args);
+  }
+  async all() {
+    return { results: this.db.query(this.sql, this.args) };
+  }
+  async first() {
+    const rows = this.db.query(this.sql, this.args);
+    return rows[0] ?? null;
+  }
+}
+
+class MockD1 {
+  constructor() {
+    this.mailboxes = [];
+    this.messages = [];
+    this.nextMailboxId = 1;
+    this.nextMessageId = 1;
+  }
+  prepare(sql) {
+    return new MockStatement(this, sql);
+  }
+  execute(sql, a) {
+    if (/^CREATE (TABLE|INDEX)/i.test(sql)) return { meta: {} };
+    if (sql.startsWith("INSERT INTO mailboxes")) {
+      const [address, token_hash, expires_at, created_at] = a;
+      if (this.mailboxes.some((b) => b.address === address || b.token_hash === token_hash)) {
+        throw new Error("UNIQUE constraint failed");
+      }
+      const row = { id: this.nextMailboxId++, address, token_hash, expires_at, revoked: 0, created_at };
+      this.mailboxes.push(row);
+      return { meta: { last_row_id: row.id } };
+    }
+    if (sql.startsWith("INSERT INTO messages")) {
+      const [mailbox_id, sender, subject, body, code, received_at] = a;
+      const row = { id: this.nextMessageId++, mailbox_id, sender, subject, body, code, received_at };
+      this.messages.push(row);
+      return { meta: { last_row_id: row.id } };
+    }
+    if (sql.startsWith("UPDATE mailboxes SET revoked = 1")) {
+      const row = this.mailboxes.find((b) => b.id === a[0]);
+      if (row) row.revoked = 1;
+      return { meta: {} };
+    }
+    if (sql.startsWith("UPDATE mailboxes SET expires_at")) {
+      const row = this.mailboxes.find((b) => b.id === a[1]);
+      if (row) row.expires_at = a[0];
+      return { meta: {} };
+    }
+    if (sql.startsWith("DELETE FROM messages WHERE mailbox_id IN")) {
+      const expiredIds = new Set(this.mailboxes.filter((b) => b.expires_at < a[0]).map((b) => b.id));
+      this.messages = this.messages.filter((m) => !expiredIds.has(m.mailbox_id));
+      return { meta: {} };
+    }
+    if (sql.startsWith("DELETE FROM messages WHERE mailbox_id =")) {
+      this.messages = this.messages.filter((m) => m.mailbox_id !== a[0]);
+      return { meta: {} };
+    }
+    if (sql.startsWith("DELETE FROM mailboxes WHERE expires_at <")) {
+      this.mailboxes = this.mailboxes.filter((b) => b.expires_at >= a[0]);
+      return { meta: {} };
+    }
+    if (sql.startsWith("DELETE FROM mailboxes WHERE id =")) {
+      this.mailboxes = this.mailboxes.filter((b) => b.id !== a[0]);
+      return { meta: {} };
+    }
+    throw new Error("MockD1 未实现 execute: " + sql);
+  }
+  query(sql, a) {
+    if (sql.includes("COUNT(msg.id)")) {
+      return [...this.mailboxes]
+        .sort((x, y) => y.created_at - x.created_at || y.id - x.id)
+        .map((b) => ({
+          id: b.id,
+          address: b.address,
+          expires_at: b.expires_at,
+          revoked: b.revoked,
+          created_at: b.created_at,
+          message_count: this.messages.filter((m) => m.mailbox_id === b.id).length,
+        }));
+    }
+    if (sql.startsWith("SELECT * FROM mailboxes WHERE token_hash")) {
+      return this.mailboxes.filter((b) => b.token_hash === a[0]);
+    }
+    if (sql.startsWith("SELECT * FROM mailboxes WHERE address")) {
+      return this.mailboxes.filter((b) => b.address === a[0]);
+    }
+    if (sql.startsWith("SELECT * FROM mailboxes WHERE id")) {
+      return this.mailboxes.filter((b) => b.id === a[0]);
+    }
+    if (sql.startsWith("SELECT id, sender, subject, body, code, received_at FROM messages")) {
+      return this.messages
+        .filter((m) => m.mailbox_id === a[0])
+        .sort((x, y) => y.received_at - x.received_at || y.id - x.id)
+        .slice(0, 50)
+        .map(({ id, sender, subject, body, code, received_at }) => ({
+          id, sender, subject, body, code, received_at,
+        }));
+    }
+    throw new Error("MockD1 未实现 query: " + sql);
+  }
+}
+
+const db = new MockD1();
+const env = {
+  DB: db,
+  ADMIN_PASSWORD: "test-admin-pass",
+  SESSION_SECRET: "test-session-secret",
+  MAIL_DOMAIN: "example.test",
+};
+const BASE = "https://mail.example.test";
+
+let passed = 0;
+function check(name, cond, extra = "") {
+  if (!cond) throw new Error(`FAIL: ${name} ${extra}`);
+  passed++;
+  console.log(`ok ${passed} - ${name}`);
+}
+
+async function req(path, opts = {}) {
+  return worker.fetch(new Request(BASE + path, opts), env, {});
+}
+
+// 1. 未登录访问后台 API 被拒
+let res = await req("/admin/api/mailboxes");
+check("未登录访问后台 API 返回 401", res.status === 401);
+
+// 2. 错密码被拒
+res = await req("/admin/api/login", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ password: "wrong" }),
+});
+check("错密码登录返回 401", res.status === 401);
+
+// 3. 正确登录拿到会话 cookie
+res = await req("/admin/api/login", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ password: "test-admin-pass" }),
+});
+check("正确密码登录成功", res.status === 200);
+const cookie = (res.headers.get("set-cookie") || "").split(";")[0];
+check("登录返回会话 cookie", cookie.startsWith("cm_session="));
+const auth = { Cookie: cookie, "Content-Type": "application/json" };
+
+// 4. 批量生成 + 格式校验
+res = await req("/admin/api/generate", {
+  method: "POST",
+  headers: auth,
+  body: JSON.stringify({ count: 3, ttlHours: 24 }),
+});
+const gen = await res.json();
+check("批量生成返回 3 行", res.status === 200 && gen.lines.length === 3);
+const lineRe = /^[a-z0-9]{10}@example\.test----https:\/\/mail\.example\.test\/code#[A-Za-z0-9_-]{43}$/;
+check("生成格式 邮箱----链接#token 正确", gen.lines.every((l) => lineRe.test(l)), gen.lines[0]);
+const [address, link] = gen.lines[0].split("----");
+const token = link.split("#")[1];
+check("数据库只存 token 哈希不存明文", db.mailboxes.every((b) => b.token_hash !== token && /^[0-9a-f]{64}$/.test(b.token_hash)));
+
+// 5. 模拟 email() 收一封含验证码的邮件（multipart + encoded-word 主题）
+const subjectB64 = Buffer.from("您的验证码", "utf-8").toString("base64");
+const bodyB64 = Buffer.from("您好，您的验证码是 482913，10 分钟内有效。", "utf-8").toString("base64");
+const rawMail = [
+  `From: =?UTF-8?B?${Buffer.from("测试服务").toString("base64")}?=<noreply@service.test>`,
+  `To: ${address}`,
+  `Subject: =?UTF-8?B?${subjectB64}?=`,
+  "MIME-Version: 1.0",
+  'Content-Type: multipart/alternative; boundary="BOUNDARY"',
+  "",
+  "--BOUNDARY",
+  'Content-Type: text/plain; charset="utf-8"',
+  "Content-Transfer-Encoding: base64",
+  "",
+  bodyB64,
+  "--BOUNDARY",
+  'Content-Type: text/html; charset="utf-8"',
+  "",
+  "<p>您的验证码是 <b>482913</b></p>",
+  "--BOUNDARY--",
+  "",
+].join("\r\n");
+let rejected = null;
+await worker.email(
+  {
+    to: address,
+    from: "noreply@service.test",
+    headers: new Headers(),
+    raw: rawMail,
+    setReject(reason) { rejected = reason; },
+  },
+  env,
+  {}
+);
+check("email() 正常收信未拒收", rejected === null);
+check("邮件已入库", db.messages.length === 1);
+check("主题 encoded-word 解码正确", db.messages[0].subject === "您的验证码", db.messages[0].subject);
+check("正文 base64 解码正确", db.messages[0].body.includes("482913"));
+check("验证码提取正确", db.messages[0].code === "482913", String(db.messages[0].code));
+
+// 6. 取码 API 凭 token 拿到验证码
+res = await req("/api/code", { headers: { "X-Code-Token": token } });
+const codeData = await res.json();
+check("取码 API 返回 200", res.status === 200);
+check("取码 API 拿到验证码 482913", codeData.messages[0]?.code === "482913");
+check("取码 API 返回邮箱地址", codeData.address === address);
+check("响应带 no-store 头", (res.headers.get("cache-control") || "").includes("no-store"));
+
+// 7. 假 token 被拒
+res = await req("/api/code", { headers: { "X-Code-Token": "invalid-token" } });
+check("假 token 返回 410", res.status === 410);
+
+// 8. 未知地址来信被 setReject
+rejected = null;
+await worker.email(
+  { to: "nosuchbox1@example.test", from: "a@b.test", headers: new Headers(), raw: rawMail,
+    setReject(reason) { rejected = reason; } },
+  env,
+  {}
+);
+check("未知地址来信被拒收", rejected !== null);
+
+// 9. 过期 token 被拒（直接改库模拟过期）
+const box = db.mailboxes.find((b) => b.address === address);
+const savedExpiry = box.expires_at;
+box.expires_at = Date.now() - 1000;
+res = await req("/api/code", { headers: { "X-Code-Token": token } });
+check("过期 token 返回 410", res.status === 410);
+box.expires_at = savedExpiry;
+
+// 10. 撤销后被拒
+res = await req(`/admin/api/mailboxes/${box.id}/revoke`, { method: "POST", headers: auth });
+check("撤销接口成功", res.status === 200);
+res = await req("/api/code", { headers: { "X-Code-Token": token } });
+check("撤销后取码返回 410", res.status === 410);
+
+// 11. 延长 + 列表 + 删除 + cron 清理
+res = await req(`/admin/api/mailboxes/${box.id}/extend`, {
+  method: "POST", headers: auth, body: JSON.stringify({ hours: 24 }),
+});
+const ext = await res.json();
+check("延长接口返回新到期时间", res.status === 200 && ext.expires_at > savedExpiry);
+res = await req("/admin/api/mailboxes", { headers: auth });
+const list = await res.json();
+check("后台列表含收信数", list.mailboxes.find((b) => b.id === box.id)?.message_count === 1);
+res = await req(`/admin/api/mailboxes/${box.id}`, { method: "DELETE", headers: auth });
+check("删除接口成功", res.status === 200 && !db.mailboxes.some((b) => b.id === box.id));
+db.mailboxes.forEach((b) => (b.expires_at = Date.now() - 1000));
+let cronDone;
+await worker.scheduled({}, env, { waitUntil: (p) => (cronDone = p) });
+await cronDone;
+check("cron 清理过期邮箱", db.mailboxes.length === 0);
+
+console.log(`\n全部 ${passed} 项自测通过`);
