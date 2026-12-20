@@ -51,6 +51,35 @@ class MockD1 {
       this.messages.push(row);
       return { meta: { last_row_id: row.id } };
     }
+    if (sql.startsWith("UPDATE mailboxes SET revoked = 1 WHERE id IN")) {
+      let changes = 0;
+      for (const b of this.mailboxes) {
+        if (a.includes(b.id) && !b.revoked) { b.revoked = 1; changes++; }
+      }
+      return { meta: { changes } };
+    }
+    if (sql.startsWith("UPDATE mailboxes SET expires_at = CASE")) {
+      const [permanentAt, now, delta, fromNow, ...ids] = a;
+      let changes = 0;
+      for (const b of this.mailboxes) {
+        if (!ids.includes(b.id)) continue;
+        if (b.expires_at >= permanentAt) { /* 永久保持不变 */ }
+        else if (b.expires_at > now) b.expires_at += delta;
+        else b.expires_at = fromNow;
+        changes++;
+      }
+      return { meta: { changes } };
+    }
+    if (sql.startsWith("DELETE FROM messages WHERE mailbox_id IN (") && !sql.includes("SELECT")) {
+      const before = this.messages.length;
+      this.messages = this.messages.filter((m) => !a.includes(m.mailbox_id));
+      return { meta: { changes: before - this.messages.length } };
+    }
+    if (sql.startsWith("DELETE FROM mailboxes WHERE id IN")) {
+      const before = this.mailboxes.length;
+      this.mailboxes = this.mailboxes.filter((b) => !a.includes(b.id));
+      return { meta: { changes: before - this.mailboxes.length } };
+    }
     if (sql.startsWith("UPDATE mailboxes SET revoked = 1")) {
       const row = this.mailboxes.find((b) => b.id === a[0]);
       if (row) row.revoked = 1;
@@ -259,6 +288,68 @@ const list = await res.json();
 check("后台列表含收信数", list.mailboxes.find((b) => b.id === box.id)?.message_count === 1);
 res = await req(`/admin/api/mailboxes/${box.id}`, { method: "DELETE", headers: auth });
 check("删除接口成功", res.status === 200 && !db.mailboxes.some((b) => b.id === box.id));
+
+// 12. 批量操作：延长 / 撤销 / 非法参数 / 删除 / 永久不变
+res = await req("/admin/api/generate", {
+  method: "POST", headers: auth, body: JSON.stringify({ count: 4, ttlHours: 24 }),
+});
+const gen2 = await res.json();
+const batchBoxes = gen2.lines.map((l) => {
+  const [addr, lnk] = l.split("----");
+  return { ...db.mailboxes.find((b) => b.address === addr), token: lnk.split("#")[1] };
+});
+const batchIds = batchBoxes.map((b) => b.id);
+const expiryBefore = batchBoxes.map((b) => db.mailboxes.find((x) => x.id === b.id).expires_at);
+res = await req("/admin/api/mailboxes/batch", {
+  method: "POST", headers: auth,
+  body: JSON.stringify({ action: "extend", ids: [batchIds[0], batchIds[1]], hours: 24 }),
+});
+const batchExt = await res.json();
+check("批量延长 affected=2", res.status === 200 && batchExt.affected === 2);
+check("批量延长后到期时间 +约24小时",
+  db.mailboxes.find((b) => b.id === batchIds[0]).expires_at >= expiryBefore[0] + 23 * 3600 * 1000 &&
+  db.mailboxes.find((b) => b.id === batchIds[2]).expires_at === expiryBefore[2]);
+res = await req("/admin/api/mailboxes/batch", {
+  method: "POST", headers: auth,
+  body: JSON.stringify({ action: "revoke", ids: [batchIds[0], batchIds[2]] }),
+});
+const batchRev = await res.json();
+check("批量撤销 affected=2", res.status === 200 && batchRev.affected === 2);
+res = await req("/api/code", { headers: { "X-Code-Token": batchBoxes[0].token } });
+check("批量撤销后取码返回 410", res.status === 410);
+for (const [name, payload] of [
+  ["批量空 ids 返回 400", { action: "revoke", ids: [] }],
+  ["批量非整数 ids 返回 400", { action: "revoke", ids: ["1"] }],
+  ["批量超 500 ids 返回 400", { action: "revoke", ids: Array.from({ length: 501 }, (_, i) => i + 1) }],
+  ["批量非法 action 返回 400", { action: "nope", ids: [batchIds[1]] }],
+  ["批量延长非法 hours 返回 400", { action: "extend", ids: [batchIds[1]], hours: 0 }],
+]) {
+  res = await req("/admin/api/mailboxes/batch", {
+    method: "POST", headers: auth, body: JSON.stringify(payload),
+  });
+  check(name, res.status === 400);
+}
+res = await req("/admin/api/generate", {
+  method: "POST", headers: auth, body: JSON.stringify({ count: 1, ttlHours: -1 }),
+});
+const permAddr = (await res.json()).lines[0].split("----")[0];
+const permBox = db.mailboxes.find((b) => b.address === permAddr);
+const permExpiry = permBox.expires_at;
+res = await req("/admin/api/mailboxes/batch", {
+  method: "POST", headers: auth,
+  body: JSON.stringify({ action: "extend", ids: [permBox.id], hours: 168 }),
+});
+check("批量延长永久邮箱到期不变",
+  res.status === 200 && db.mailboxes.find((b) => b.id === permBox.id).expires_at === permExpiry);
+res = await req("/admin/api/mailboxes/batch", {
+  method: "POST", headers: auth,
+  body: JSON.stringify({ action: "delete", ids: [batchIds[1], batchIds[3]] }),
+});
+const batchDel = await res.json();
+check("批量删除 affected=2 且记录消失",
+  res.status === 200 && batchDel.affected === 2 &&
+  !db.mailboxes.some((b) => b.id === batchIds[1] || b.id === batchIds[3]));
+
 db.mailboxes.forEach((b) => (b.expires_at = Date.now() - 1000));
 let cronDone;
 await worker.scheduled({}, env, { waitUntil: (p) => (cronDone = p) });
