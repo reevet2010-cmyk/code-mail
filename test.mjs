@@ -159,6 +159,7 @@ const env = {
   DB: db,
   ADMIN_PASSWORD: "test-admin-pass",
   SESSION_SECRET: "test-session-secret",
+  API_KEY: "test-api-key",
   MAIL_DOMAIN: "example.test",
 };
 const BASE = "https://mail.example.test";
@@ -403,6 +404,30 @@ res = await req("/api/code", { headers: { "X-Code-Token": batchReset.lines[0].sp
 check("批量更换后新 token 返回 200", res.status === 200);
 res = await req("/admin/api/mailboxes/999999/reset", { method: "POST", headers: auth });
 check("更换不存在的邮箱返回 404", res.status === 404);
+
+// 15. API Key 鉴权：正确 key 免登录、错误 key 拒绝、未设置时带 key 仍拒绝
+res = await req("/admin/api/generate", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-API-Key": "test-api-key" },
+  body: JSON.stringify({ count: 1, ttlHours: 24 }),
+});
+const apiGen = await res.json();
+check("正确 X-API-Key 不登录可生成邮箱",
+  res.status === 200 && apiGen.lines?.length === 1 && lineRe.test(apiGen.lines[0]));
+res = await req("/admin/api/mailboxes", {
+  headers: { Authorization: "Bearer test-api-key" },
+});
+check("正确 Bearer API Key 不登录可看列表", res.status === 200);
+res = await req("/admin/api/mailboxes", {
+  headers: { "X-API-Key": "wrong-key" },
+});
+check("错误 API Key 返回 401", res.status === 401);
+delete env.API_KEY;
+res = await req("/admin/api/mailboxes", {
+  headers: { "X-API-Key": "test-api-key" },
+});
+check("未设置 API_KEY 时带 key 仍返回 401", res.status === 401);
+env.API_KEY = "test-api-key";
 
 db.mailboxes.forEach((b) => (b.expires_at = Date.now() - 1000));
 let cronDone;

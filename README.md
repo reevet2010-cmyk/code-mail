@@ -116,6 +116,43 @@ npx wrangler deploy
 | D1 `database_id` | `wrangler.toml` 的 `[[d1_databases]]` | `wrangler d1 create code-mail-db` 输出的值，绑定变量名固定 `DB`。**fork 后必须改成你自己的** |
 | `ADMIN_PASSWORD` | secret | 后台 `/admin` 登录密码。只能用 `wrangler secret put` 或控制台密钥变量设置，不进文件、不进聊天 |
 | `SESSION_SECRET` | secret（可选） | 后台会话 cookie 的 HMAC 签名密钥；不设则由 `ADMIN_PASSWORD` 派生 |
+| `API_KEY` | secret（可选） | 程序调用后台 API 的密钥；设置后请求头带 `X-API-Key` 或 `Authorization: Bearer` 即可免登录调用，不设则只能用后台密码登录 cookie |
+
+## API
+
+后台和取码页都由 API 驱动，可以直接用程序调用。
+
+**鉴权**（后台接口 `/admin/api/*`，登录接口除外）：二选一——
+1. 先 `POST /admin/api/login` 拿会话 cookie（12 小时），后续请求带 cookie；
+2. 设置 `API_KEY` secret 后，请求头带 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`，免登录直接调用。
+
+设置 API Key：`npx wrangler secret put API_KEY`，或在 Cloudflare 控制台 Worker 设置 → 变量和密钥里添加密钥变量 `API_KEY`。key 自己生成一段足够长的随机字符串，不要写进代码仓库。
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/api/code` | GET | 取码：请求头 `X-Code-Token: <token>`，返回邮箱、有效期、邮件列表（含提取的验证码）；链接失效返回 410 |
+| `/admin/api/login` | POST | `{password}` 登录，返回会话 cookie |
+| `/admin/api/generate` | POST | `{count, ttlHours}` 批量生成，`ttlHours=-1` 为永久，返回 `lines`（一行一个 `邮箱----链接`） |
+| `/admin/api/mailboxes` | GET | 邮箱列表（状态、到期时间、收信数） |
+| `/admin/api/mailboxes/:id/reset` | POST | 更换链接，返回新行 `line`，旧链接立即失效 |
+| `/admin/api/mailboxes/:id/extend` | POST | `{hours}` 延长有效期 |
+| `/admin/api/mailboxes/:id` | DELETE | 删除邮箱及其邮件 |
+| `/admin/api/mailboxes/batch` | POST | `{action: "reset"\|"delete"\|"extend", ids: [...], hours}` 批量操作，reset 返回 `lines` |
+
+示例（用 API Key 生成 10 个 1 天有效期的邮箱）：
+
+```bash
+curl -X POST https://mail.example.com/admin/api/generate \
+  -H "X-API-Key: <你的 API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"count":10,"ttlHours":24}'
+```
+
+取码示例（token 是取码链接 `#` 后面的部分）：
+
+```bash
+curl https://mail.example.com/api/code -H "X-Code-Token: <token>"
+```
 
 ## AI 安装方法
 
@@ -205,7 +242,7 @@ npx wrangler deploy
 node test.mjs
 ```
 
-用 mock D1 跑 46 项自测：登录、批量生成格式、token 只存哈希、收信入库、验证码提取、取码 API、过期 / 假 token 拒绝、延长、删除、批量操作、更换链接（旧失效/新可用/继续收信）、cron 清理。全部通过才建议部署。
+用 mock D1 跑 50 项自测：登录、批量生成格式、token 只存哈希、收信入库、验证码提取、取码 API、过期 / 假 token 拒绝、延长、删除、批量操作、更换链接（旧失效/新可用/继续收信）、cron 清理。全部通过才建议部署。
 
 ## 许可证
 
