@@ -2,7 +2,7 @@
 
 后台批量生成「邮箱地址 ---- 取码链接」，打开链接不用登录就能看该邮箱收到的验证码；每个邮箱可单独设置有效期，可更换链接、延长、删除，过期自动清理。整套跑在 Cloudflare 免费额度上：单 Worker + D1，无构建步骤、无外部依赖，只收信、不发信。
 
-> **English:** code-mail is a self-hosted, receive-only verification-code mailbox on Cloudflare Workers + D1. An admin batch-generates `address----https://mail.example.com/code#token` pairs with per-mailbox expiry; anyone holding the link can read that mailbox's incoming mail and extracted OTP code without logging in. Links can be reset (old link dies instantly, mailbox keeps receiving) or extended, expired mailboxes are cleaned up automatically, and tokens are stored only as SHA-256 hashes.
+> **English:** code-mail is a self-hosted, receive-only verification-code mailbox on Cloudflare Workers + D1. An admin batch-generates `address----https://mail.example.com/code#token` pairs with per-mailbox expiry; anyone holding the link can read that mailbox's incoming mail and extracted OTP code without logging in. Links can be reset (old link dies instantly, mailbox keeps receiving) or extended, expired mailboxes are cleaned up automatically, and tokens are stored in D1 so the admin list can show and copy the full link again.
 
 > ⚠️ **Fork / 克隆后必须改成你自己的值**：本仓库 `wrangler.toml` 里的 `MAIL_DOMAIN` 和 D1 `database_id` 是原部署者自己的值。部署前务必把 `MAIL_DOMAIN` 改成你的邮箱域名、把 `database_id` 改成你自己 `wrangler d1 create` 输出的值，否则生成的邮箱地址和数据库绑定都会指向别人的配置。管理员密码不要写进任何文件，用 `wrangler secret put ADMIN_PASSWORD` 设置。
 
@@ -40,7 +40,7 @@
 
 - 域名在 Cloudflare 开 Email Routing，catch-all（全收）规则指向本 Worker，所有地址的来信都进 Worker。
 - Worker 按收件地址查 D1：邮箱存在且未过期才存邮件并提取验证码，否则拒收。
-- `/admin` 生成邮箱时随机生成 10 位前缀和 32 字节 token；token 只在生成结果里出现一次，数据库只存它的 SHA-256 哈希。
+- `/admin` 生成邮箱时随机生成 10 位前缀和 32 字节 token；token 明文与 SHA-256 哈希都存入数据库，后台列表可随时拼出完整取码链接方便对比和复制（改版前生成的旧邮箱没有明文 token，点「更换链接」后即可显示）。
 - 取码页从 URL 的 `#` 后面读 token，放进请求头调 API；token 不进 URL query、不进服务器日志的路径部分。
 
 ## 项目结构
@@ -99,9 +99,9 @@ npx wrangler deploy
 
 1. 打开 `https://mail.你的域名/admin`，用管理员密码登录。
 2. 选数量（1–500）和有效期（1 小时 / 1 天 / 7 天 / 30 天 / 永久 / 自定义小时数），点「批量生成」。
-3. 输出一行一个 `邮箱----取码链接`，一键复制或导出 txt。**链接只显示这一次**（数据库只存 token 哈希，无法找回），请及时保存；丢了只能重新生成或在后台删除该邮箱。
+3. 输出一行一个 `邮箱----取码链接`，一键复制或导出 txt。token 已存入数据库，之后在后台邮箱列表里也能查看、对比和复制完整链接。
 4. 把邮箱地址填到需要收验证码的地方，打开对应取码链接即可看验证码（大字 + 复制按钮）和邮件列表，页面每 5 秒自动刷新新邮件。
-5. 后台列表可看每个邮箱的状态、剩余时间、收信数：
+5. 后台列表可看每个邮箱的完整取码链接（可点击打开、可复制 `邮箱----链接` 整行）、状态、剩余时间、收信数：
    - **更换链接**：只换 token，旧链接立即失效、新链接填入上方输出框；邮箱地址不变，已收邮件保留，新邮件继续入库。链接发错人/泄露时用这个，不影响邮箱继续使用。
    - **延长**：在当前到期时间上 +1 天 / +7 天，链接不变。
    - **删除**：立即删除邮箱及其全部邮件，不可恢复。
@@ -128,7 +128,7 @@ npx wrangler deploy
 - 带请求体的接口请发 `Content-Type: application/json`，请求体为 JSON 对象；请求体不是合法 JSON 时按空对象处理，必填参数会因此校验失败返回 400。
 - 时间字段（`expires_at`、`created_at`、`received_at`）都是毫秒级 Unix 时间戳。永久邮箱的 `expires_at` 固定为 `253402300799000`（9999-12-31），判断永久可看它是否远大于当前时间。
 - `lines` / `line` 格式为一行一个 `邮箱地址----取码链接`，例如 `abc1234567@example.com----https://mail.example.com/code#<token>`。取码链接的域名取请求本身的域名（origin），用哪个域名调生成接口，链接就是哪个域名。
-- token 只在生成/更换的响应里出现这一次，数据库只存它的 SHA-256 哈希，丢了无法找回，只能更换链接。token 等同于该邮箱的只读凭证，请妥善保管，不要写进公开代码或日志。
+- token 明文与 SHA-256 哈希都存入数据库，后台列表接口会返回 `token`、拼好的 `url` 和整行 `line`，方便对比和找回；改版前生成的旧邮箱 token 为 `null`，更换链接后才有。token 等同于该邮箱的只读凭证，请妥善保管后台密码和 API Key，不要写进公开代码或日志。
 - 取码没有推送，靠轮询：建议每 5 秒调一次 `GET /api/code`（取码页就是这个间隔），拿到验证码后停止；长时间无邮件时可放慢到 10–30 秒，避免无谓请求。
 
 ### 鉴权
@@ -276,6 +276,9 @@ curl -X POST https://mail.example.com/admin/api/generate \
     {
       "id": 3,
       "address": "abc1234567@example.com",
+      "token": "<token>",
+      "url": "https://mail.example.com/code#<token>",
+      "line": "abc1234567@example.com----https://mail.example.com/code#<token>",
       "expires_at": 253402300799000,
       "revoked": 0,
       "created_at": 1798675200000,
@@ -285,7 +288,7 @@ curl -X POST https://mail.example.com/admin/api/generate \
 }
 ```
 
-字段说明：`id` 是后续更换/延长/删除/批量操作用的邮箱 ID；`revoked` 为 1 表示旧版撤销状态（新版前端已改用更换链接）；`message_count` 是该邮箱已入库邮件数。列表不返回 token（数据库里只有哈希）。
+字段说明：`id` 是后续更换/延长/删除/批量操作用的邮箱 ID；`token` 是存入数据库的取码 token，`url` 是拼好的完整取码链接，`line` 是 `邮箱----链接` 整行，方便对比和复制；改版前生成的旧邮箱这三项为 `null`，更换链接后才有。`revoked` 为 1 表示旧版撤销状态（新版前端已改用更换链接）；`message_count` 是该邮箱已入库邮件数。
 
 错误：未鉴权 401。
 
@@ -409,13 +412,14 @@ curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
 常用操作：
 1. 生成邮箱：POST /admin/api/generate，JSON 体 {"count":10,"ttlHours":24}
    count 1-500；ttlHours 是有效期小时数（1=1小时，24=1天，168=7天，720=30天），-1 表示永久。
-   响应 lines 数组一行一个「邮箱地址----取码链接」，把邮箱和链接成对保存，token 只出现这一次。
+   响应 lines 数组一行一个「邮箱地址----取码链接」，把邮箱和链接成对保存；token 已存库，之后也能从列表接口找回。
 2. 取验证码：从取码链接的 # 后面取出 token，每 5 秒轮询
    GET /api/code，请求头 X-Code-Token: <token>
    响应 messages 数组按时间倒序，最新一封的 code 字段就是验证码（为 null 时看 body 全文）；
    messages 为空说明还没收到，继续轮询，拿到后停止。
-3. 邮箱列表：GET /admin/api/mailboxes，返回 id、address、expires_at（毫秒时间戳，
-   253402300799000 表示永久）、message_count。
+3. 邮箱列表：GET /admin/api/mailboxes，返回 id、address、token、url（拼好的取码链接）、
+   line（邮箱----链接整行）、expires_at（毫秒时间戳，253402300799000 表示永久）、message_count；
+   旧邮箱 token/url/line 可能为 null，更换链接后才有。
 4. 更换链接：POST /admin/api/mailboxes/{id}/reset，旧链接立即失效，响应 line 是新行；
    邮箱地址不变、邮件保留。
 5. 延长有效期：POST /admin/api/mailboxes/{id}/extend，JSON 体 {"hours":168}。
@@ -473,7 +477,7 @@ curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
 
 ## 安全说明
 
-- **token 只存哈希**：取码链接的 token 是 32 字节随机数，数据库只存 SHA-256 哈希；即使数据库泄露，也无法反推出可用链接。链接只在生成时显示一次。
+- **token 明文存库**：为方便后台列表随时拼出完整链接对比和复制，取码 token 明文与 SHA-256 哈希都存入 D1。代价是数据库或后台/API Key 泄露时，攻击者能直接拿到全部可用取码链接；请务必保管好管理员密码、API Key 和 Cloudflare 账号。
 - **token 不进 query**：取码页从 URL fragment（`#` 后）读 token 并放进 `X-Code-Token` 请求头，fragment 不会发给服务器、不进访问日志路径。
 - **只收不发**：系统没有任何发信功能，不能被用来冒充你的域名发垃圾邮件。
 - **未知地址拒收**：没生成过、已过期的地址来信直接 `setReject`，不入库、不占存储。
@@ -507,7 +511,7 @@ curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
 
 **链接丢了能找回吗？**
 
-不能。数据库只存 token 哈希，后台也看不到链接原文。重新生成一个新邮箱即可，旧的可以在后台删除。
+新生成或更换过链接的邮箱可以：后台列表会显示完整取码链接，列表接口也返回 `token`/`url`/`line`。改版前生成的旧邮箱没存明文 token、无法反推，点「更换链接」后新链接就会显示在列表里（旧链接随之失效）。
 
 **生成的邮箱能收多久？**
 
@@ -523,7 +527,7 @@ curl -X POST https://mail.example.com/admin/api/mailboxes/batch \
 node test.mjs
 ```
 
-用 mock D1 跑 55 项自测：登录、批量生成格式、token 只存哈希、收信入库、验证码提取、取码 API、过期 / 假 token 拒绝、延长、删除、批量操作、更换链接（旧失效/新可用/继续收信）、页面内嵌脚本语法、数据库异常时登录与接口报错、cron 清理。全部通过才建议部署。
+用 mock D1 跑 58 项自测：登录、批量生成格式、token 明文存库与列表拼链接、旧邮箱无 token、收信入库、验证码提取、取码 API、过期 / 假 token 拒绝、延长、删除、批量操作、更换链接（旧失效/新可用/继续收信）、页面内嵌脚本语法、数据库异常时登录与接口报错、cron 清理。全部通过才建议部署。
 
 ## 许可证
 

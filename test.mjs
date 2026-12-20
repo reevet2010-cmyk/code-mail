@@ -36,12 +36,13 @@ class MockD1 {
   }
   execute(sql, a) {
     if (/^CREATE (TABLE|INDEX)/i.test(sql)) return { meta: {} };
+    if (/^ALTER TABLE mailboxes ADD COLUMN token/i.test(sql)) return { meta: {} };
     if (sql.startsWith("INSERT INTO mailboxes")) {
-      const [address, token_hash, expires_at, created_at] = a;
+      const [address, token, token_hash, expires_at, created_at] = a;
       if (this.mailboxes.some((b) => b.address === address || b.token_hash === token_hash)) {
         throw new Error("UNIQUE constraint failed");
       }
-      const row = { id: this.nextMailboxId++, address, token_hash, expires_at, revoked: 0, created_at };
+      const row = { id: this.nextMailboxId++, address, token, token_hash, expires_at, revoked: 0, created_at };
       this.mailboxes.push(row);
       return { meta: { last_row_id: row.id } };
     }
@@ -80,13 +81,14 @@ class MockD1 {
       this.mailboxes = this.mailboxes.filter((b) => !a.includes(b.id));
       return { meta: { changes: before - this.mailboxes.length } };
     }
-    if (sql.startsWith("UPDATE mailboxes SET token_hash")) {
-      const row = this.mailboxes.find((b) => b.id === a[1]);
+    if (sql.startsWith("UPDATE mailboxes SET token =")) {
+      const row = this.mailboxes.find((b) => b.id === a[2]);
       if (!row) return { meta: { changes: 0 } };
-      if (this.mailboxes.some((b) => b.id !== row.id && b.token_hash === a[0])) {
+      if (this.mailboxes.some((b) => b.id !== row.id && b.token_hash === a[1])) {
         throw new Error("UNIQUE constraint failed");
       }
-      row.token_hash = a[0];
+      row.token = a[0];
+      row.token_hash = a[1];
       row.revoked = 0;
       return { meta: { changes: 1 } };
     }
@@ -126,6 +128,7 @@ class MockD1 {
         .map((b) => ({
           id: b.id,
           address: b.address,
+          token: b.token ?? null,
           expires_at: b.expires_at,
           revoked: b.revoked,
           created_at: b.created_at,
@@ -210,7 +213,12 @@ const lineRe = /^[a-z0-9]{10}@example\.test----https:\/\/mail\.example\.test\/co
 check("生成格式 邮箱----链接#token 正确", gen.lines.every((l) => lineRe.test(l)), gen.lines[0]);
 const [address, link] = gen.lines[0].split("----");
 const token = link.split("#")[1];
-check("数据库只存 token 哈希不存明文", db.mailboxes.every((b) => b.token_hash !== token && /^[0-9a-f]{64}$/.test(b.token_hash)));
+check("数据库存 token 明文与哈希", db.mailboxes.find((b) => b.address === address)?.token === token &&
+  db.mailboxes.every((b) => b.token_hash !== b.token && /^[0-9a-f]{64}$/.test(b.token_hash)));
+res = await req("/admin/api/mailboxes", { headers: auth });
+const genList = await res.json();
+const genBox = genList.mailboxes.find((b) => b.address === address);
+check("列表拼出完整取码链接方便对比", genBox?.token === token && genBox?.url === link && genBox?.line === gen.lines[0]);
 
 // 5. 模拟 email() 收一封含验证码的邮件（multipart + encoded-word 主题）
 const subjectB64 = Buffer.from("您的验证码", "utf-8").toString("base64");
@@ -364,11 +372,19 @@ check("批量删除 affected=2 且记录消失",
   !db.mailboxes.some((b) => b.id === batchIds[1] || b.id === batchIds[3]));
 
 // 13. 更换链接：旧 token 失效、新 token 可用、已撤销恢复、新邮件继续入库
+// 模拟改版前旧邮箱：token 列为空，列表链接为空，更换后恢复显示
+db.mailboxes.find((b) => b.id === batchIds[0]).token = null;
+res = await req("/admin/api/mailboxes", { headers: auth });
+const legacyBox = (await res.json()).mailboxes.find((b) => b.id === batchIds[0]);
+check("旧邮箱未存 token 时列表链接为空", legacyBox?.token === null && legacyBox?.url === null && legacyBox?.line === null);
 res = await req(`/admin/api/mailboxes/${batchIds[0]}/reset`, { method: "POST", headers: auth });
 const reset1 = await res.json();
 check("更换链接返回新行", res.status === 200 && lineRe.test(reset1.line) &&
   reset1.line.startsWith(db.mailboxes.find((b) => b.id === batchIds[0]).address + "----"));
 const resetToken = reset1.line.split("#")[1];
+res = await req("/admin/api/mailboxes", { headers: auth });
+const resetBox = (await res.json()).mailboxes.find((b) => b.id === batchIds[0]);
+check("更换后列表同步新 token 与链接", resetBox?.token === resetToken && resetBox?.line === reset1.line);
 res = await req("/api/code", { headers: { "X-Code-Token": batchBoxes[0].token } });
 check("更换后旧 token 取码返回 410", res.status === 410);
 res = await req("/api/code", { headers: { "X-Code-Token": resetToken } });
