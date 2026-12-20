@@ -1,0 +1,25 @@
+# code-mail：链接取码邮箱（单 Worker + D1）
+name = "code-mail"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+# 每小时清理过期邮箱及其邮件
+[triggers]
+crons = ["0 * * * *"]
+
+[vars]
+# 邮箱域名：生成的地址形如 xxxxxxxxxx@MAIL_DOMAIN
+# 部署时改成你自己的域名（DNS 托管在 Cloudflare、已开 Email Routing 的那个）
+MAIL_DOMAIN = "felixcode.cc.cd"
+
+# ADMIN_PASSWORD 不要写在这里，用 secret 设置：
+#   npx wrangler secret put ADMIN_PASSWORD
+# 可选 SESSION_SECRET（会话签名密钥，不设则由 ADMIN_PASSWORD 派生）：
+#   npx wrangler secret put SESSION_SECRET
+
+[[d1_databases]]
+binding = "DB"
+database_name = "code-mail-db"
+# 部署时填 wrangler d1 create code-mail-db 输出的 database_id
+database_id = "3fe4e873-06a0-45fa-8a5f-241104f69fe9"
