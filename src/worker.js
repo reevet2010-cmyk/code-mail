@@ -156,6 +156,10 @@ const PAGE_CSS = `
   button{background:#1877f2;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:14px;cursor:pointer}
   button.ghost{background:#eef1f5;color:#1c1e21} button.danger{background:#e41e3f}
   button.small{padding:5px 10px;font-size:12px;margin-right:6px}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .batchbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
+  .batchbar .muted{font-size:13px}
+  input[type=checkbox]{width:auto;padding:0;cursor:pointer}
   table{width:100%;border-collapse:collapse;font-size:13px} th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #eee;vertical-align:top}
   .muted{color:#777;font-size:12px} .err{color:#c00} .ok{color:#0a7d2c}
   .code{font-size:40px;font-weight:700;letter-spacing:4px;margin:8px 0;word-break:break-all}
@@ -199,7 +203,14 @@ function adminPage() {
   <div class="card">
     <div class="row"><div><strong>邮箱列表</strong></div>
     <div style="text-align:right"><button class="ghost small" id="refreshBtn">刷新</button></div></div>
-    <table><thead><tr><th>邮箱</th><th>状态</th><th>剩余时间</th><th>收信数</th><th>操作</th></tr></thead>
+    <div class="batchbar">
+      <span class="muted" id="batchCount">已选 0 个</span>
+      <button class="ghost small" id="batchRevoke" disabled>批量撤销</button>
+      <button class="ghost small" id="batchExtend1" disabled>批量 +1天</button>
+      <button class="ghost small" id="batchExtend7" disabled>批量 +7天</button>
+      <button class="danger small" id="batchDelete" disabled>批量删除</button>
+    </div>
+    <table><thead><tr><th><input type="checkbox" id="selectAll" title="全选"></th><th>邮箱</th><th>状态</th><th>剩余时间</th><th>收信数</th><th>操作</th></tr></thead>
     <tbody id="listBody"></tbody></table>
   </div>
 </div>
@@ -218,11 +229,37 @@ function fmtRemain(ms){
   const m=Math.floor(ms/60000),d=Math.floor(m/1440),h=Math.floor(m%1440/60),mm=m%60;
   return (d?d+'天':'')+(h?h+'小时':'')+mm+'分钟';
 }
+const selected=new Set();
+function updateBatchBar(){
+  $('batchCount').textContent='已选 '+selected.size+' 个';
+  for(const id of['batchRevoke','batchExtend1','batchExtend7','batchDelete'])
+    $(id).disabled=selected.size===0;
+  const boxes=[...document.querySelectorAll('.rowCheck')];
+  const all=$('selectAll');
+  all.checked=boxes.length>0&&boxes.every(c=>c.checked);
+  all.indeterminate=boxes.some(c=>c.checked)&&!all.checked;
+}
+async function batchAction(action,hours,confirmText){
+  if(!selected.size){alert('请先勾选邮箱');return;}
+  if(confirmText&&!confirm(confirmText.replace('{n}',selected.size)))return;
+  try{
+    await api('/admin/api/mailboxes/batch',{method:'POST',
+      body:JSON.stringify({action,ids:[...selected],hours})});
+    selected.clear();
+    await loadList();
+  }catch(e){alert(e.message);}
+}
 async function loadList(){
   const d=await api('/admin/api/mailboxes');
+  selected.clear();
   const tb=$('listBody');tb.textContent='';
   for(const b of d.mailboxes){
     const tr=document.createElement('tr');
+    const checkTd=document.createElement('td');
+    const check=document.createElement('input');
+    check.type='checkbox';check.className='rowCheck';check.value=b.id;
+    check.onchange=()=>{check.checked?selected.add(b.id):selected.delete(b.id);updateBatchBar();};
+    checkTd.appendChild(check);tr.appendChild(checkTd);
     const status=b.revoked?'已撤销':(b.expires_at<=Date.now()?'已过期':'有效');
     const cells=[b.address,status,fmtRemain(b.expires_at-Date.now()),String(b.message_count)];
     for(const c of cells){const td=document.createElement('td');td.textContent=c;tr.appendChild(td);}
@@ -235,6 +272,7 @@ async function loadList(){
     mk('删除','danger',()=>{if(confirm('删除 '+b.address+' 及其邮件？'))return api('/admin/api/mailboxes/'+b.id,{method:'DELETE'});});
     tr.appendChild(td);tb.appendChild(tr);
   }
+  updateBatchBar();
 }
 async function showPanel(){$('loginCard').hidden=true;$('panel').hidden=false;await loadList();}
 $('loginBtn').onclick=async()=>{
@@ -271,6 +309,18 @@ $('downloadBtn').onclick=()=>{
   a.download='code-mail.txt';a.click();URL.revokeObjectURL(a.href);
 };
 $('refreshBtn').onclick=loadList;
+$('selectAll').onchange=e=>{
+  selected.clear();
+  for(const c of document.querySelectorAll('.rowCheck')){
+    c.checked=e.target.checked;
+    if(c.checked)selected.add(Number(c.value));
+  }
+  updateBatchBar();
+};
+$('batchRevoke').onclick=()=>batchAction('revoke',undefined,'撤销选中的 {n} 个邮箱？链接将立即失效。');
+$('batchExtend1').onclick=()=>batchAction('extend',24);
+$('batchExtend7').onclick=()=>batchAction('extend',168);
+$('batchDelete').onclick=()=>batchAction('delete',undefined,'删除选中的 {n} 个邮箱及其全部邮件？不可恢复。');
 // 已有会话则直接进面板
 api('/admin/api/mailboxes').then(()=>showPanel()).catch(()=>{});
 </script></body></html>`;
@@ -431,6 +481,53 @@ async function handleMailboxAction(request, env, id, action) {
     return json({ ok: true });
   }
   return json({ error: "未知操作" }, 404);
+}
+
+const PERMANENT_EXPIRES_AT = 253402300799000;
+
+async function handleBatchAction(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const { action } = body;
+  if (!["revoke", "delete", "extend"].includes(action)) {
+    return json({ error: "批量操作不合法" }, 400);
+  }
+  if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 500 ||
+      !body.ids.every((id) => Number.isInteger(id) && id > 0)) {
+    return json({ error: "ids 必须是 1-500 个正整数" }, 400);
+  }
+  const ids = [...new Set(body.ids)];
+  const placeholders = ids.map(() => "?").join(",");
+
+  if (action === "revoke") {
+    const r = await env.DB.prepare(
+      `UPDATE mailboxes SET revoked = 1 WHERE id IN (${placeholders}) AND revoked = 0`
+    ).bind(...ids).run();
+    return json({ ok: true, affected: r.meta?.changes ?? 0 });
+  }
+  if (action === "delete") {
+    await env.DB.prepare(
+      `DELETE FROM messages WHERE mailbox_id IN (${placeholders})`
+    ).bind(...ids).run();
+    const r = await env.DB.prepare(
+      `DELETE FROM mailboxes WHERE id IN (${placeholders})`
+    ).bind(...ids).run();
+    return json({ ok: true, affected: r.meta?.changes ?? 0 });
+  }
+  // extend：已过期从现在起算，未过期在原到期上加，永久邮箱保持不变
+  const hours = Number(body.hours);
+  if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365) {
+    return json({ error: "延长时长不合法" }, 400);
+  }
+  const now = Date.now();
+  const delta = Math.round(hours * 3600 * 1000);
+  const r = await env.DB.prepare(
+    `UPDATE mailboxes SET expires_at = CASE
+       WHEN expires_at >= ? THEN expires_at
+       WHEN expires_at > ? THEN expires_at + ?
+       ELSE ? END
+     WHERE id IN (${placeholders})`
+  ).bind(PERMANENT_EXPIRES_AT, now, delta, now + delta, ...ids).run();
+  return json({ ok: true, affected: r.meta?.changes ?? 0 });
 }
 
 async function handleCodeApi(request, env) {
@@ -669,6 +766,9 @@ async function handleFetch(request, env) {
     }
     if (path === "/admin/api/mailboxes" && request.method === "GET") {
       return handleList(env);
+    }
+    if (path === "/admin/api/mailboxes/batch" && request.method === "POST") {
+      return handleBatchAction(request, env);
     }
     const m = path.match(/^\/admin\/api\/mailboxes\/(\d+)(?:\/(revoke|extend))?$/);
     if (m) {
