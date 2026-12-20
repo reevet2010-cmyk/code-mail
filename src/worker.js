@@ -131,7 +131,20 @@ async function makeSessionCookie(env) {
   return `${SESSION_COOKIE}=${payload}.${sig}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_MS / 1000}`;
 }
 
+async function hasValidApiKey(request, env) {
+  if (!env.API_KEY) return false;
+  let provided = request.headers.get("x-api-key") || "";
+  if (!provided) {
+    const auth = request.headers.get("authorization") || "";
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (match) provided = match[1].trim();
+  }
+  if (!provided) return false;
+  return timingSafeEqual(provided, env.API_KEY);
+}
+
 async function isAdmin(request, env) {
+  if (await hasValidApiKey(request, env)) return true;
   if (!env.ADMIN_PASSWORD) return false;
   const cookie = request.headers.get("cookie") || "";
   const match = cookie.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`));
