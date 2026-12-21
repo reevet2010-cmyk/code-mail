@@ -449,6 +449,10 @@ env.API_KEY = "test-api-key";
 res = await req("/admin");
 const adminHtml = await res.text();
 check("后台页有登录中与超时提示", adminHtml.includes("登录中…") && adminHtml.includes("请求超时，请重试"));
+check("后台列表 token 列只显示 token、复制整行", adminHtml.includes("<th>token</th>") &&
+  !adminHtml.includes("<th>取码链接</th>") &&
+  adminHtml.includes("span.textContent=b.token") &&
+  adminHtml.includes("cp.onclick=()=>copyText(b.line,cp)"));
 // 页面内嵌脚本必须能解析：模板字符串里未转义的 \n 曾让整段脚本语法错误、登录按钮无反应
 for (const pagePath of ["/admin", "/code"]) {
   const pageHtml = await (await req(pagePath)).text();
